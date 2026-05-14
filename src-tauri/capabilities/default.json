@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the main window",
+  "windows": ["main", "coach"],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "core:window:allow-show",
+    "core:event:allow-emit",
+    "core:window:allow-set-focus",
+    "core:window:allow-hide",
+    "core:event:allow-listen",
+    "core:window:allow-current-monitor",
+    "core:window:allow-set-position"
+  ]
+}
