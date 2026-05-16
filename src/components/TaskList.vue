@@ -8,7 +8,7 @@ defineProps<{
   templates?: TaskTemplate[]; // For Ghost tasks
 }>();
 
-defineEmits(['edit-task']); 
+defineEmits(['edit-task', 'schedule']); 
 
 </script>
 
@@ -27,7 +27,8 @@ defineEmits(['edit-task']);
       v-for="template in templates"
       :key="template.id"
       :template-id="template.id"
-      @edit="$emit('edit-task', $event)" 
+      @edit="$emit('edit-task', $event)"
+      @schedule="$emit('schedule', $event)" 
     />
   </div>
 </template>

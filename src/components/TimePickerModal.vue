@@ -35,13 +35,15 @@ function modifyTime(secondsToAdd: number) {
 // Handles typing in the individual hour/minute inputs
 function setHours(e: Event) {
     const h = parseInt((e.target as HTMLInputElement).value) || 0;
-    internalSeconds.value = (h * 3600) + (minutes.value * 60);
+    const currentSecondsRemainder = internalSeconds.value % 60; // Keep the '30s' part
+    internalSeconds.value = (h * 3600) + (minutes.value * 60) + currentSecondsRemainder;
     stringInput.value = secondsToShortString(internalSeconds.value);
 }
 
 function setMinutes(e: Event) {
     const m = parseInt((e.target as HTMLInputElement).value) || 0;
-    internalSeconds.value = (hours.value * 3600) + (m * 60);
+    const currentSecondsRemainder = internalSeconds.value % 60; // Keep the '30s' part
+    internalSeconds.value = (hours.value * 3600) + (m * 60) + currentSecondsRemainder;
     stringInput.value = secondsToShortString(internalSeconds.value);
 }
 

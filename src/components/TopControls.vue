@@ -100,6 +100,11 @@ function handleStartBreak() {
                         {{ isRunningPomodoro ? 'pause' : 'play_arrow' }}
                     </span>
                 </button>
+                <button class="ctrl-btn round" @click="taskStore.resetPomodoro()">
+                    <span class="material-icons" :style="{ color: isRunningPomodoro ? 'var(--accent-primary)' : '' }">
+                        replay
+                    </span> 
+                </button>
 
                 <!-- FORCE BREAK BUTTON -->
                 <button class="ctrl-btn round" :disabled="!isRunningPomodoro" @click="handleStartBreak"
@@ -156,6 +161,9 @@ function handleStartBreak() {
     /* FIXED HEIGHT: Prevents layout jumping */
     height: 70px;
     box-sizing: border-box;
+    position : sticky;
+    top : 0;
+    width: 100%;
 }
 
 

@@ -16,9 +16,8 @@ onMounted(async () => {
     message.value = event.payload.message;
     buttons.value = event.payload.buttons || [];
     currentEmote.value = event.payload.emote || 'coach_neutral';
-    console.log("emote");
-    console.log(currentEmote.value);
-    timerString.value = ""; // Reset timer string when morphing
+  
+    timerString.value = event.payload.timeString || ""; // Reset timer string when morphing
   });
 
   // NEW: Listen for the ticker

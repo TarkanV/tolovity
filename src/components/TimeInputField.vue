@@ -45,7 +45,7 @@ function handleModalSave(seconds: number) {
   :placeholder="'e.g. 1h 30m'" 
 />
             <!-- The Clock Button -->
-            <button type="button" class="clock-btn" @click="isModalOpen = true" title="Advanced Picker">
+            <button type="button" class="clock-btn" @click="isModalOpen = true" title="Advanced Picker" tabindex="-1">
                 <span class="material-icons">schedule</span>
             </button>
         </div>

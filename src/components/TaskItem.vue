@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
+import { formatFriendlyDate } from '../utils/timeUtils';
 
 // 1. DEFINE PROPS: What data does this component receive?
 const props = defineProps<{
@@ -9,12 +10,13 @@ const props = defineProps<{
     templateId?: string; // Passed if it's a Ghost task
 }>();
 
-const emit = defineEmits(['edit']); // Add this near defineProps
+
+const emit = defineEmits(['edit', 'schedule']);
 
 const taskStore = useTaskStore();
 const ui = useUiStore();
 
-const todayDate = taskStore.getLogicalDate();
+const todayDate = taskStore.currentLogicalDate;
 
 // 2. SMART COMPUTEDS: Figure out what we are looking at
 
@@ -129,9 +131,10 @@ function handleComplete() {
                 <span v-if="!props.instanceId && displayInstance" class="today-badge">Today</span>
 
                 <!-- NEW: Next Occurrence Indicator (Only visible if it's not a ghost, and not happening today) -->
-                <span v-if="!displayInstance && nextOccurrence" class="next-date-badge">
+                 <span v-if="nextOccurrence" class="next-date-badge">
                     <span class="material-icons" style="font-size: 14px; margin-right: 4px;">event</span>
-                    {{ nextOccurrence }}
+                    <!-- WHAT CHANGED: Human friendly format -->
+                    Next > {{ formatFriendlyDate(nextOccurrence) }}
                 </span>
             </div>
 
@@ -172,6 +175,11 @@ function handleComplete() {
             <button class="icon-btn"
                 @click="emit('edit', { templateId: template?.id, instanceId: displayInstance?.id })">
                 <span class="material-icons">edit</span>
+            </button>
+
+            <!-- Schedule Manually -->
+             <button v-if="!props.instanceId" class="icon-btn" @click="emit('schedule', template!.id)" title="Schedule Manually">
+                <span class="material-icons">event_available</span>
             </button>
 
             <!-- Delete Button -->

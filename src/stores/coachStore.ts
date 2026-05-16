@@ -3,6 +3,7 @@ import { PhysicalPosition, primaryMonitor, Window } from '@tauri-apps/api/window
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'; 
 import { listen } from '@tauri-apps/api/event';
 import { useTaskStore } from './taskStore';
+import { formatMMSS } from '../utils/timeUtils';
 
 export interface CoachButton {
   label: string;
@@ -29,14 +30,14 @@ export const useCoachStore = defineStore('coach', () => {
    * Summons the Coach Overlay with specific content.
    * @param emote - The ID of the expression to show (e.g., 'angry', 'neutral')
    */
-  async function summon(message: string, buttons: CoachButton[] = [], emote: string = 'neutral') {
+  async function summon(message: string, buttons: CoachButton[] = [], emote: string = 'neutral', timeString: string | null = null) {
     const overlayWin = await WebviewWindow.getByLabel('coach'); // We keep the window label 'coach' in config for now
 
     if (overlayWin) {
       await positionOverlay(overlayWin);
       
       // We send the emote along with the message and buttons
-      await overlayWin.emit('coach-open', { message, buttons, emote });
+      await overlayWin.emit('coach-open', { message, buttons, emote, timeString });
 
       await overlayWin.show();
       await overlayWin.setFocus();
@@ -46,6 +47,11 @@ export const useCoachStore = defineStore('coach', () => {
   async function banish() {
     const overlayWin = await WebviewWindow.getByLabel('coach');
     if (overlayWin) await overlayWin.hide();
+  }
+
+    async function syncTimer(seconds: number) {
+      const timeString = formatMMSS(seconds);
+      await updateTimer(timeString);
   }
 
   async function updateTimer(timeString: string) {
@@ -66,12 +72,19 @@ export const useCoachStore = defineStore('coach', () => {
         if (action === 'start-break') {
             taskStore.forceStartBreak(taskStore.focusedPomodoroId);
             // MORPH the bubble into the Break Timer interface
+
+
+            // 2. IMMEDIATE SYNC: Get the newly set session time and push to UI immediately
+            const inst = taskStore.instances[taskStore.focusedPomodoroId];
+            const initialTime = inst?.sessionRemaining !== undefined ? formatMMSS(inst.sessionRemaining) : null;
+
+            
             summon("Taking a Break...", [
                 { label: "Skip Break", action: "skip-break", color: "#f2cb6c" },
                 { label: "Stop Task", action: "stop-task", color: "#f26c6c" },
                 
             ], 
-            'jekky-coach',
+            'jekky-coach', initialTime,
         );
         } 
         else if (action === 'skip-break') {
@@ -84,5 +97,5 @@ export const useCoachStore = defineStore('coach', () => {
         }
     });
 
-  return { summon, banish, updateTimer };
+  return { summon, banish, updateTimer, syncTimer };
 });

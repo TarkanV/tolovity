@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, reactive } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
+import { useSettingsStore } from '../stores/settingsStore';
+import { getLocalDateString } from '../utils/timeUtils';
 
 // Import our new components
 import TaskList from '../components/TaskList.vue';
 import TaskItem from '../components/TaskItem.vue'; // Optional, but good practice
 import TaskCreator from '../components/TaskCreator.vue';
 
-//import TaskEditModal from '../components/TaskEditModal.vue';
+
 import TaskSidebar from '../components/TaskSidebar.vue';
 import NoticeBanner from '../components/NoticeBanner.vue';
 import TopControls from '../components/TopControls.vue';
+
+import { onMounted } from 'vue';
+
+
+
+
 // --- Modal ---
 const isModalOpen = ref(false);
 const editingTemplateId = ref<string | null>(null);
@@ -18,8 +26,18 @@ const editingInstanceId = ref<string | null>(null);
 
 const taskStore = useTaskStore();
 
+
+
 // --- STATE for the View ---
-const activeDate = ref(taskStore.getLogicalDate());
+const activeDate = ref(taskStore.currentLogicalDate);
+
+// Initial load for today when the component is created
+
+onMounted(() => {
+    taskStore.runRolloverSweep();
+});
+
+taskStore.loadAndSpawnInstancesForDate(activeDate.value);
 
 
 // --- DATA FETCHING (from the store) ---
@@ -27,6 +45,17 @@ const activeDate = ref(taskStore.getLogicalDate());
 const overdueInstances = computed(() => taskStore.getOverdueInstances());
 const dailyInstances = computed(() => taskStore.getDailyInstances(activeDate.value));
 const pinnedGhosts = computed(() => taskStore.getPinnedGhosts());
+
+const dailyTodo = computed(() => dailyInstances.value.filter(i => i.status !== 'completed'));
+const dailyCompleted = computed(() => dailyInstances.value.filter(i => i.status === 'completed'));
+
+
+const collapsed = reactive({
+    overdue: false,
+    daily: false,
+    completed: true, // Start completed as collapsed to save space
+    ghosts: false
+});
 
 // --- ACTIONS ---
 
@@ -38,20 +67,21 @@ function handleEdit({ templateId, instanceId }: { templateId: string, instanceId
 }
 
 // Nav helpers
+// Nav helpers (FIXED: No more toISOString)
 function goToYesterday() {
   const d = new Date(activeDate.value);
   d.setDate(d.getDate() - 1);
-  activeDate.value = d.toISOString().split('T')[0];
-  // Load tasks for the new date
+  activeDate.value = getLocalDateString(d); // <-- SAFELY GET STRING
   taskStore.loadAndSpawnInstancesForDate(activeDate.value);
 }
 
 function goToToday() {
-  activeDate.value = taskStore.getLogicalDate();
+  activeDate.value = taskStore.currentLogicalDate; // <-- SNAP TO REACTIVE STORE DATE
 }
 
-// Initial load for today when the component is created
-taskStore.loadAndSpawnInstancesForDate(activeDate.value);
+
+
+
 </script>
 
 <template>
@@ -64,37 +94,60 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
         <button @click="goToYesterday" class="icon-button" title="Previous Day">
           <span class="material-icons">chevron_left</span>
         </button>
-        <span class="date-display">{{ activeDate === taskStore.getLogicalDate() ? 'Today' : activeDate }}</span>
-        <button @click="goToToday" class="icon-button" title="Go to Today" v-if="activeDate !== taskStore.getLogicalDate()">
+        <span class="date-display">{{ activeDate === taskStore.currentLogicalDate ? 'Today' : activeDate }}</span>
+        <button @click="goToToday" class="icon-button" title="Go to Today" v-if="activeDate !== taskStore.currentLogicalDate">
           <span class="material-icons">today</span>
         </button>
       </div>
     </div>
 
       <!-- Add Task Form -->
-    <TaskCreator default-recurrence="ghost" :default-pinned="true" />
+    <TaskCreator default-recurrence="ghost" :default-pinned="true"/>
 
 
 
 
 
     <div class="tasks-container">
-      <!-- Section 1: Overdue Tasks -->
-      <div class="task-section" v-if="overdueInstances.length > 0">
-        <h3 class="section-title">Overdue</h3>
-        <TaskList :instances="overdueInstances" @edit-task="handleEdit"/>
+      
+
+      <!-- Section 1: Today's Tasks -->
+      <div class="task-section">
+        
+        <h3 class="section-title collapsible" @click="collapsed.daily = !collapsed.daily">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.daily }">expand_more</span>
+          {{ activeDate === taskStore.currentLogicalDate ? "Today's Plan" : "Daily Plan" }}
+        </h3>
+           <TaskList  v-if="!collapsed.daily" :instances="dailyTodo" @edit-task="handleEdit"/>
+      </div>
+      <!-- Section 2: Overdue Tasks -->
+        <div 
+        class="task-section" 
+        v-if="activeDate === taskStore.currentLogicalDate && overdueInstances.length > 0"
+      >
+        <h3 class="section-title collapsible" @click="collapsed.overdue = !collapsed.overdue">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.overdue }">expand_more</span>
+          Overdue
+        </h3>
+        <TaskList  v-if="!collapsed.overdue" :instances="overdueInstances" @edit-task="handleEdit"/>
       </div>
 
-      <!-- Section 2: Today's Tasks -->
-      <div class="task-section">
-        <h3 class="section-title">Today's Plan</h3>
-        <TaskList :instances="dailyInstances" @edit-task="handleEdit"/>
+       <!-- ---Completed Section --- -->
+      <div class="task-section" v-if="dailyCompleted.length > 0">
+        <h3 class="section-title collapsible" @click="collapsed.completed = !collapsed.completed">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.completed }">expand_more</span>
+          Completed
+        </h3>
+        <TaskList v-if="!collapsed.completed" :instances="dailyCompleted" @edit-task="handleEdit"/>
       </div>
 
       <!-- Section 3: Pinned Ghost Tasks -->
       <div class="task-section" v-if="pinnedGhosts.length > 0">
-        <h3 class="section-title">Pinned & Unscheduled</h3>
-        <TaskList :templates="pinnedGhosts" @edit-task="handleEdit"/>
+        <h3 class="section-title collapsible" @click="collapsed.ghosts = !collapsed.ghosts">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.ghosts }">expand_more</span>
+          Pinned & Unscheduled
+        </h3>
+        <TaskList v-if="!collapsed.ghosts" :templates="pinnedGhosts" @edit-task="handleEdit"/>
       </div>
     </div>
 
@@ -105,9 +158,8 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
     :instance-id="editingInstanceId"
     @close="isModalOpen = false" 
     />
-     <!--
-     <TaskEditModal :is-open="isModalOpen" :template-id="editingTemplateId" @close="isModalOpen = false" />
-    -->
+    
+    
   </div>
 </template>
 
@@ -116,6 +168,7 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
   display: flex;
   flex-direction: column;
   height: 100%;
+  position : relative;
 }
 
 .top-bar {
@@ -123,6 +176,8 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
   justify-content: space-between;
   align-items: center;
   margin-bottom: 20px;
+  position : relative;
+  
 }
 
 .date-nav {
@@ -144,8 +199,14 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
 }
 /* ... all the other styles from your previous ActivitiesView go here ... */
 .tasks-container {
-  overflow-y: auto; /* Allows the list to scroll if it gets too long */
+ 
   flex-grow: 1;
+ 
+  
+}
+
+.view-container{
+  padding : 20px 20px;
 }
 
 .task-section {
@@ -159,6 +220,23 @@ taskStore.loadAndSpawnInstancesForDate(activeDate.value);
   font-size: 0.9em;
   font-weight: 700;
 }
+
+.section-title.collapsible {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    transition: color 0.2s;
+}
+.section-title.collapsible:hover { color: var(--text-primary); }
+
+.chevron {
+    font-size: 18px;
+    transition: transform 0.3s ease;
+    color: var(--accent-primary);
+}
+.chevron.rotated { transform: rotate(-90deg); }
 
 .add-box {
   display: flex;

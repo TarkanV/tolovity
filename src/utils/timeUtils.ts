@@ -34,6 +34,13 @@ export function parseTimeString(input: string): number {
     return Math.round(totalSeconds);
 }
 
+export function formatMMSS(seconds: number): string {
+    const s = Math.max(0, seconds);
+    const m = Math.floor(s / 60).toString().padStart(2, '0');
+    const sec = (s % 60).toString().padStart(2, '0');
+    return `${m}:${sec}`;
+}
+
 /**
  * Converts seconds into a clean "Xh Ym" string for inputs.
  */
@@ -42,10 +49,80 @@ export function secondsToShortString(seconds: number): string {
     
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60; 
     
     let result = "";
     if (h > 0) result += `${h}h `;
-    if (m > 0 || h === 0) result += `${m}m`; // Always show minutes even if 0h
+    if (m > 0) result += `${m}m `; // Always show minutes even if 0h
+
+
+    if (s > 0) {
+        result += `${s}s`;
+    } else if (h === 0 && m === 0) {
+        // Fallback for zero
+        return "";
+    }
     
     return result.trim();
+}
+
+export function getLocalDateString(d: Date): string {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+
+export function parseLocalDateAtNoon(dateStr: string): Date {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d, 12, 0, 0, 0);
+}
+
+
+// IN src/utils/timeUtils.ts (Add to the bottom of the file)
+
+/**
+ * Returns "Month Year" (e.g., "May 2026")
+ */
+export function getMonthLabel(dateStr: string): string {
+    const d = parseLocalDateAtNoon(dateStr);
+    return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+
+/**
+ * Returns the Monday of the week (e.g., "Week of May 11")
+ */
+export function getWeekStartLabel(dateStr: string): string {
+    const d = parseLocalDateAtNoon(dateStr);
+    const day = d.getDay();
+    const diff = d.getDate() - day + (day === 0 ? -6 : 1); // Adjust for Sunday
+    d.setDate(diff);
+    const month = d.toLocaleDateString('en-US', { month: 'short' });
+    return `Week of ${month} ${d.getDate()}`;
+}
+
+/**
+ * Returns friendly day string (e.g., "Thursday, May 14")
+ */
+export function getDayLabel(dateStr: string): string {
+    const d = parseLocalDateAtNoon(dateStr);
+    return d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+}
+
+
+
+export function formatFriendlyDate(dateStr: string): string {
+    if (!dateStr) return "";
+    const d = parseLocalDateAtNoon(dateStr);
+    const now = new Date();
+    
+    const options: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' };
+    
+    // Only show the year if it's not the current year
+    if (d.getFullYear() !== now.getFullYear()) {
+        options.year = 'numeric';
+    }
+    
+    return d.toLocaleDateString('en-US', options);
 }

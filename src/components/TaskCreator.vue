@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
-import { useTaskStore, type TaskTemplate, type RecurrenceType } from '../stores/taskStore';
+import { useTaskStore, type TaskTemplate, type RecurrenceType, TimerType } from '../stores/taskStore';
+import { useSettingsStore } from '../stores/settingsStore';
 import TaskFormFields from './TaskFormFields.vue';
 
 const props = defineProps<{
@@ -9,20 +10,21 @@ const props = defineProps<{
 }>();
 
 const taskStore = useTaskStore();
+const settingsStore = useSettingsStore();
 const wrapperRef = ref<HTMLElement | null>(null); // To detect clicks outside
 const isExpanded = ref(false);
 const titleInput = ref('');
 
 // Helper to reset the form to clean defaults
 const getInitialData = () => ({
-    imerType: 'stopwatch',
+    timerType:  settingsStore.config.defaultTimerType || 'stopwatch',
     estimatedTime: 0,
     workSessionDuration: 0,
     breakDuration: 0,
-    recurrenceType: props.defaultRecurrence || 'ghost',
+    recurrenceType: settingsStore.config.defaultRecurrenceType || 'ghost',
     recurrenceInterval: 1,
     recurrenceDays: [],
-    scheduledDate: taskStore.getLogicalDate(),
+    scheduledDate: taskStore.currentLogicalDate,
     isPinned: props.defaultPinned ?? false,
 } as Partial<TaskTemplate>);
 
@@ -60,9 +62,9 @@ function handleSave() {
 
     const newTaskData: Partial<TaskTemplate> = {
         ...formData.value,
-        estimatedTime: (formData.value.estimatedTime || 0) * 60,
-        workSessionDuration: (formData.value.workSessionDuration || 0) * 60,
-        breakDuration: (formData.value.breakDuration || 0) * 60,
+        estimatedTime: (formData.value.estimatedTime || 0),
+        workSessionDuration: (formData.value.workSessionDuration || 0),
+        breakDuration: (formData.value.breakDuration || 0),
     };
 
     taskStore.addTemplate(titleInput.value.trim(), newTaskData);

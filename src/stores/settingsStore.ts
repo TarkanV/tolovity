@@ -1,9 +1,10 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
+import { TimerType } from './taskStore';
 
 // --- SCHEMA DEFINITIONS ---
 // This defines the "UI Builder" rules for our settings.
-export type SettingType = 'boolean' | 'number' | 'time' | 'text' | 'password';
+export type SettingType = 'boolean' | 'number' | 'select' | 'time' | 'text' | 'password';
 
 export interface SettingDefinition {
   id: keyof SettingsConfig; // Must match exactly with a key in SettingsConfig
@@ -13,7 +14,7 @@ export interface SettingDefinition {
   group: string; // Used to organize the UI into sections
   min?: number;
   max?: number;
-  
+  options?: { label: string; value: any }[];
 }
 
 // --- STATE INTERFACE ---
@@ -21,8 +22,11 @@ export interface SettingDefinition {
 export interface SettingsConfig {
   // General
   dayResetHour: number; // e.g., 4 for 4:00 AM
+   overdueThresholdDays: number; 
   
   // Pomodoro Defaults (Stored in Minutes for easy UI editing)
+  defaultTimerType: 'stopwatch' | 'pomodoro' | 'tabata';
+  defaultRecurrenceType : 'none' | 'daily' | 'weekly' | 'every_x_days' | 'ghost'; 
   defaultWorkMinutes: number;
   defaultBreakMinutes: number;
   
@@ -44,10 +48,27 @@ export interface SettingsConfig {
 export const SETTINGS_SCHEMA: SettingDefinition[] =[
   // Group: General
   { id: 'dayResetHour', label: 'Day Reset Hour (24h)', description: 'At what hour does "Today" become "Yesterday"?', type: 'number', group: 'General', min: 0, max: 23 },
-  
+   { id: 'overdueThresholdDays', label: 'Overdue Auto-Fail Threshold (Days)', description: 'Days before an overdue task is marked as failed.', type: 'number', group: 'General', min: 0 },
   // Group: Task Defaults
+
+  { id: 'defaultTimerType', label: 'Default Timer Type', type: 'select', group: 'Task Defaults', options: [
+    { label: 'Pomodoro', value: 'pomodoro'},
+    { label: 'Stopwatch', value: 'stopwatch' },
+    { label: 'Tabata', value: 'tabata' }
+
+  ] },
   { id: 'defaultWorkMinutes', label: 'Default Work Session (Min)', type: 'number', group: 'Task Defaults', min: 0 },
   { id: 'defaultBreakMinutes', label: 'Default Break Duration (Min)', type: 'number', group: 'Task Defaults', min: 0 },
+  { id: 'defaultRecurrenceType', label: 'Default Recurrence Type', type: 'select', group: 'Task Defaults', options: [
+    
+    { label: 'One Time (On Specific Date)', value: 'none' },
+    { label: 'Daily', value: 'daily' },
+    { label: 'Weekly', value: 'weekly' },
+    { label: 'Every X Days', value: 'every_x_days' },
+  ]
+  },
+
+  
   { id: 'countBreakTimeInTask', label: 'Count Breaks in Task Time', description: 'If enabled, break durations add to your total time spent on the task.', type: 'boolean', group: 'Task Defaults' },
   // Group: Slack Monitor
   { id: 'slackMonitorStartTime', label: 'Monitor Start Time', description: 'When should Coach start watching you?', type: 'time', group: 'Slack Monitor' },
@@ -68,8 +89,11 @@ export const useSettingsStore = defineStore('settings', () => {
   // The actual configuration data. These are the default values on first load.
   const config = ref<SettingsConfig>({
     dayResetHour: 4,
+    overdueThresholdDays: 1,
+    defaultTimerType: 'pomodoro',
     defaultWorkMinutes: 25,
     defaultBreakMinutes: 5,
+    defaultRecurrenceType: 'none',
     slackMonitorStartTime: "09:00",
     slackMonitorEndTime: "17:00",
     slackToleranceMinutes: 1,

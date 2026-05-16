@@ -14,6 +14,8 @@
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+  min-width: 0;
+  min-height: 0;
 }
 
 
@@ -66,4 +68,30 @@ button {
 
 .icon-button .material-icons {
   font-size: 24px;
+}
+
+
+/* Global Scrollbar Customization */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent; 
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 10px;
+  border: 2px solid var(--bg-primary); /* Creates a "floating" effect */
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-secondary);
+}
+
+/* Ensure the body doesn't have its own scrollbar */
+body {
+  overflow: hidden;
 }

@@ -16,20 +16,6 @@ const props = defineProps<{
 }>();
 
 
-// Watch for changes in the formData to auto-fill the co-dependent Pomodoro fields
-watch(() => props.formData.workSessionDuration, (newVal) => {
-    // If Work Session is set to > 0, and Break is currently 0
-    if (newVal && newVal > 0 && !props.formData.breakDuration) {
-        props.formData.breakDuration = settingsStore.getDefaultBreakSeconds();
-    }
-});
-
-watch(() => props.formData.breakDuration, (newVal) => {
-    // If Break is set to > 0, and Work Session is currently 0
-    if (newVal && newVal > 0 && !props.formData.workSessionDuration) {
-        props.formData.workSessionDuration = settingsStore.getDefaultWorkSeconds();
-    }
-});
 
 const weekDays = [
     { label: 'Sun', value: 0 }, { label: 'Mon', value: 1 }, { label: 'Tue', value: 2 },
@@ -59,19 +45,24 @@ function toggleDay(dayNumber: number) {
                 @update:model-value="formData.estimatedTime = $event" label="Estimate" />
         </div>
         
-        <div class="form-group">
-            <label>Timer Type</label>
-            <select v-model="formData.timerType">
-                <option value="stopwatch">Stopwatch (Counts Up)</option>
-                <option value="pomodoro">Pomodoro (Work & Break Sessions)</option>
-            </select>
-        </div>
+        
        
-        <div class="form-row" v-if="formData.timerType === 'pomodoro'">
-            <TimeInputField :model-value="formData.workSessionDuration ?? 0"
-                @update:model-value="formData.workSessionDuration = $event" label="Work Session" />
-            <TimeInputField :model-value="formData.breakDuration ?? 0"
-                @update:model-value="formData.breakDuration = $event" label="Break" />
+        <div class="form-row">
+            <div style="display: flex; flex-direction: column; flex : 1;">
+                <label>Timer Type</label>
+                <select v-model="formData.timerType" id="timer-type">
+                    <option value="stopwatch">Stopwatch (Counts Up)</option>
+                    <option value="pomodoro">Pomodoro (Break Sessions)</option>
+                    <option value="tabata">Tabata (Sub-tasks)</option>
+                </select>
+            </div>
+            <div style="display: flex; flex : 1;" v-if="formData.timerType === 'pomodoro'">
+                <TimeInputField :model-value="formData.workSessionDuration ?? 0"
+                    @update:model-value="formData.workSessionDuration = $event" label="Work Session" />
+                <TimeInputField :model-value="formData.breakDuration ?? 0"
+                    @update:model-value="formData.breakDuration = $event" label="Break" />
+            </div>
+        
         </div>
 
         <div class="form-group">
@@ -102,8 +93,9 @@ function toggleDay(dayNumber: number) {
         </div>
 
         <div class="form-group" v-if="formData.recurrenceType !== 'ghost'">
-            <label>Date (Specific date or Start of recurrence)</label>
-            <input v-model="formData.scheduledDate" type="date" />
+            <label>Start Date (Locked after creation)</label>
+            <!-- WHAT CHANGED: Added :disabled="!!formData.id" -->
+            <input v-model="formData.scheduledDate" type="date" :disabled="!!formData.id" />
         </div>
 
         <div class="form-group" v-if="formData.recurrenceType === 'ghost'">
@@ -114,6 +106,24 @@ function toggleDay(dayNumber: number) {
                 {{ formData.isPinned ? 'Pinned' : 'Unpinned' }}
             </button>
         </div>
+
+        <div class="form-group">
+            <label>Overdue Behavior</label>
+            <div class="form-row">
+                <label class="checkbox-label" title="Lenient Mode">
+                <input type="checkbox" v-model="formData.lenientMode" />
+                No Overdue
+            </label>
+            
+            <label class="checkbox-label" :class="{ 'disabled': !formData.lenientMode }" title=" Don't delete if missed">
+                <!-- WHAT CHANGED: Keep instances is disabled unless Lenient is checked -->
+                <input type="checkbox" v-model="formData.keepInstances" :disabled="!formData.lenientMode" />
+                Keep Past Instances
+            </label>
+            </div>
+        </div>
+
+
     </div>
 </template>
 
@@ -138,7 +148,7 @@ function toggleDay(dayNumber: number) {
 
 .form-row .form-group {
     flex: 1 1 30%;
-    min-width: 120px;
+    width: 100px;
 }
 
 label {
@@ -201,4 +211,23 @@ select {
 .pin-toggle-btn .material-icons {
     font-size: 20px;
 }
+
+.checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    margin-top: 8px;
+    cursor: pointer;
+}
+.checkbox-label.disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+input[disabled] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 </style>

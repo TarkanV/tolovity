@@ -1,7 +1,21 @@
-# Tauri + Vue + TypeScript
+# Tolovity - A Productivity Timing and Accountability App  
 
-This template should help get you started developing with Vue 3 and TypeScript in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+Tolovity is designed to help you manage your time effectively, set goals, and hold yourself accountable for your productivity. With features like time tracking, task management, and progress visualization, you can stay focused and motivated to achieve your objectives.
 
-## Recommended IDE Setup
+## Features
 
-- [VS Code](https://code.visualstudio.com/) + [Vue - Official](https://marketplace.visualstudio.com/items?itemName=Vue.volar) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+- **Goal Setting and Time Tracking**: Define your daily goals and track your time spent on each of them to stay focused.
+- **Slack Monitor**: Keeps an eye on your Slack activity to ensure you're not getting distracted.
+- **Progress Visualization**: Get insights into your productivity patterns through the timeline view of your history.
+
+
+## Getting Started
+
+1. Clone the repository: `git clone https://github.com/yourusername/tolovity.git`
+2. Install dependencies: `npm install`
+3. Start the development server: `npm run tauri dev`
+
+## Contributing
+
+Contributions to Tolovity! are welcome! If you have suggestions for improvements or bug reports, don't hesitate to open an issue or submit a pull request.
+

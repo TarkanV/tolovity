@@ -2,8 +2,7 @@
 import { ref, watch, onMounted, onUnmounted } from 'vue';
 import { useTaskStore, type TaskTemplate } from '../stores/taskStore';
 import TaskFormFields from './TaskFormFields.vue';
-import TimePickerModal from './TimePickerModal.vue';
-import { parseTimeString, secondsToShortString } from '../utils/timeUtils';
+import { useUiStore } from '../stores/uiStore';
 
 import TimeInputField from './TimeInputField.vue';
 
@@ -15,7 +14,7 @@ const props = defineProps<{
 
 const emit = defineEmits(['close']);
 const taskStore = useTaskStore();
-
+const ui = useUiStore();
 // --- STATE ---
 const formData = ref<Partial<TaskTemplate>>({});
 const instanceTimeSpent = ref(0); // Tracks the actual instance time
@@ -77,16 +76,38 @@ onUnmounted(() => document.removeEventListener('keydown', handleGlobalKeydown));
 
 
 // --- SAVE LOGIC ---
-function handleSave() {
+async function handleSave() {
     if (!props.templateId) return;
-
 
     if (formData.value.recurrenceType === 'ghost') formData.value.scheduledDate = null;
 
-    // Save Template
-    taskStore.updateTemplate(props.templateId, formData.value);
+    const today = taskStore.currentLogicalDate;
+    const newDate = formData.value.scheduledDate;
+    let mode: 'merge' | 'overwrite-last' | 'overwrite-all' = 'merge';
+    
+    if (newDate && newDate < today) {
+        // DRY/Optimized: Use the index instead of filtering the whole global list
+        const historyCount = (taskStore.instancesByTemplate[props.templateId] || []).length;
 
-    // Save Instance Time (Only if an instance was provided)
+        if (historyCount > 0) {
+            const choice = await ui.showDialog({
+                title: 'Past Schedule Conflict',
+                message: 'This task has history. Since you are setting a start date in the past, how should we handle existing instances?',
+                isDanger: true,
+                buttons: [
+                     { label: 'Cancel', value: 'cancel', className: 'btn-secondary', isCancel: true },
+                    { label: 'Keep History', value: 'merge', className: 'btn-primary' },
+                    { label: 'Replace Last', value: 'overwrite-last', className: 'btn-primary', isDefault: true },
+                    { label: 'Wipe All', value: 'overwrite-all', className: 'btn-danger' }
+                ]
+            });
+            if (choice === 'cancel') return;
+            mode = choice;
+        }
+    }
+
+    taskStore.updateTemplate(props.templateId, formData.value, mode);
+
     if (props.instanceId) {
         taskStore.updateInstanceTime(props.instanceId, instanceTimeSpent.value);
     }
@@ -153,7 +174,7 @@ function handleSave() {
     top: 0;
     right: 0;
     bottom: 0;
-    width: 450px;
+    width: 520px;
     max-width: 90vw;
     background: var(--bg-secondary);
     border-left: 1px solid var(--border-color);

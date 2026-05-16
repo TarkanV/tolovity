@@ -1,18 +1,45 @@
 <script setup lang="ts">
     import { useUiStore } from '../stores/uiStore';
+    import { onMounted, onUnmounted } from 'vue';
     const ui = useUiStore();
 
+    function handleKeydown(e: KeyboardEvent) {
+
+        
+        if (!ui.isOpen) return;
+     
+        if (e.key === 'Enter') {
+            const defaultBtn = ui.buttons.find(b => b.isDefault);
+            if (defaultBtn) ui.handleAction(defaultBtn.value);
+        } else if (e.key === 'Escape') {
+            const cancelBtn = ui.buttons.find(b => b.isCancel);
+            if (cancelBtn) ui.handleAction(cancelBtn.value);
+        }
+    }
+
+    onMounted(() => window.addEventListener('keydown', handleKeydown));
+    onUnmounted(() => window.removeEventListener('keydown', handleKeydown));
+
 </script>
+
+<!-- IN src/components/GlobalDialog.vue -->
 
 <template>
     <div v-if="ui.isOpen" class="dialog-overlay" @click.self="ui.handleAction(false)">
         <div class="dialog-card">
+           <!-- Keep your existing header logic -->
            <h3 :class="{ 'text-danger': ui.isDanger }">{{ ui.title }}</h3>
            <p>{{ ui.message }}</p>
+           
            <div class="dialog-actions">
-                <button class="btn-secondary" @click="ui.handleAction(false)">{{ ui.cancelText }}</button>
-                <button :class="ui.isDanger ? 'btn-danger' : 'btn-primary'" @click="ui.handleAction(true)">
-                {{ ui.confirmText }}
+                <!-- NEW: Dynamic loop that respects your CSS classes -->
+                <button 
+                    v-for="btn in ui.buttons" 
+                    :key="btn.label"
+                    :class="btn.className || 'btn-primary'"
+                    @click="ui.handleAction(btn.value)"
+                >
+                    {{ btn.label }}
                 </button>
             </div>
         </div>

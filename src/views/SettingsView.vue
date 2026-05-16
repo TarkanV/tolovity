@@ -43,6 +43,18 @@ const groupedSettings = computed(() => {
                 <span class="slider"></span>
               </label>
 
+
+              <!-- 2. NEW: SELECT DROPDOWN -->
+              <select 
+                v-else-if="setting.type === 'select'" 
+                v-model="settingsStore.config[setting.id]"
+                class="control-input"
+              >
+                <option v-for="opt in setting.options" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+
               <!-- NUMBER: Render a number input with min/max -->
               <input v-else-if="setting.type === 'number'" type="number"
                 v-model.number="settingsStore.config[setting.id]" :id="setting.id" :min="setting.min" :max="setting.max"
@@ -78,9 +90,9 @@ const groupedSettings = computed(() => {
 
 
 .settings-content {
-  overflow-y: auto;
+ 
   padding-bottom: 40px;
-  padding-right: 40px;
+ 
 }
 .settings-content::-webkit-scrollbar{
   width: 6px;

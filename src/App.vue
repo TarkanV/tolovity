@@ -134,12 +134,18 @@ const views = {
   }
 
   .main-content {
-    flex-grow: 1; /* Takes up the remaining space */
-    padding: 40px;
-    padding-top : 16px;
-    overflow-y: auto; /* Allows content to scroll if it's too tall */
+      flex-grow: 1;
+      height: 100vh;
+      overflow-y: auto; /* The scrollbar lives here, at the edge */
+      padding: 0;       /* REMOVE padding from here */
   }
 
+  .main-content > * {
+    padding: 40px;
+    padding-top: 16px;
+    min-height: 100%;
+    box-sizing: border-box;
+  }
 
 
   

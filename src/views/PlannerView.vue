@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, reactive } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
 import TaskList from '../components/TaskList.vue';
 
 import TaskCreator from '../components/TaskCreator.vue';
 //import TaskEditModal from '../components/TaskEditModal.vue';
 import TaskSidebar from '../components/TaskSidebar.vue';
+import ScheduleModal from '../components/ScheduleModal.vue';
+
+
+const activeTemplates = computed(() => taskStore.activeTemplates);
+const archivedTemplates = computed(() => taskStore.archivedTemplates);
+
+const collapsed = reactive({
+    active: false,
+    archive: true // Hide archive by default
+});
 
 const taskStore = useTaskStore();
 
@@ -13,13 +23,26 @@ const taskStore = useTaskStore();
 // Modal State
 const isModalOpen = ref(false);
 const editingTemplateId = ref<string | null>(null);
+
+
+const isScheduleOpen = ref(false);
+const schedulingTemplateId = ref<string | null>(null);
+
     
+function handleSchedule(id: string) {
+    console.log("handling schedule");
+    schedulingTemplateId.value = id;
+    isScheduleOpen.value = true;
+   
+}
 
 
+function openEditModal({ templateId }: { templateId: string }) {
 
-function openEditModal(templateId: string) {
   editingTemplateId.value = templateId;
+  console.log(editingTemplateId.value);
   isModalOpen.value = true;
+
 }
 
 // Convert the Templates dictionary into an array for the UI
@@ -37,19 +60,39 @@ const allTemplates = computed(() => Object.values(taskStore.templates));
     <TaskCreator default-recurrence="ghost" :default-pinned="true" />
 
     <div class="templates-list">
-      <!-- We re-use TaskList. We need to listen for an edit event (we'll add that next) -->
-      <TaskList 
-        :templates="allTemplates" 
-        @edit-task="openEditModal" 
-      />
+      <!-- Section 1: Active Templates -->
+      <div class="task-section">
+        <h3 class="section-title collapsible" @click="collapsed.active = !collapsed.active">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.active }">expand_more</span>
+          Active Templates
+        </h3>
+        <TaskList v-if="!collapsed.active" :templates="activeTemplates" @edit-task="openEditModal" @schedule="handleSchedule" />
+      </div>
+
+      <!-- Section 2: Archived Templates (NEW) -->
+      <div class="task-section" v-if="archivedTemplates.length > 0" style="margin-top: 40px; opacity: 0.7;">
+        <h3 class="section-title collapsible" @click="collapsed.archive = !collapsed.archive">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.archive }">expand_more</span>
+          Archived Tasks (Completed Ghosts)
+        </h3>
+        <TaskList v-if="!collapsed.archive" :templates="archivedTemplates" @edit-task="openEditModal" @schedule="handleSchedule" />
+      </div>
     </div>
 
     <TaskSidebar 
     :is-open="isModalOpen" 
     :template-id="editingTemplateId" 
+    
     @close="isModalOpen = false" 
     />
+    
   </div>
+
+  <ScheduleModal 
+        :is-open="isScheduleOpen" 
+        :template-id="schedulingTemplateId" 
+        @close="isScheduleOpen = false" 
+    />
 </template>
 
 <style scoped>
@@ -80,4 +123,29 @@ const allTemplates = computed(() => Object.values(taskStore.templates));
   border-radius: 0 6px 6px 0;
   cursor: pointer;
 }
+
+.section-title {
+  color: var(--text-secondary);
+  margin-bottom: 15px;
+  text-transform: uppercase;
+  font-size: 0.9em;
+  font-weight: 700;
+}
+
+.section-title.collapsible {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    transition: color 0.2s;
+}
+.section-title.collapsible:hover { color: var(--text-primary); }
+
+.chevron {
+    font-size: 18px;
+    transition: transform 0.3s ease;
+    color: var(--accent-primary);
+}
+.chevron.rotated { transform: rotate(-90deg); }
 </style>
