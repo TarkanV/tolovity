@@ -57,10 +57,13 @@ Desktop.ini
 .env.*.local
 
 
+src/App-back.vue
+src/views/SettingsView-back.vue
 src-tauri/target
 src-tauri/gen
 src-tauri/icons
 src-tauri/src/generated
+src/assets/audio/*
 
 # Tauri Bundles and Installers
 # (You may want to comment these out if you are backing up release builds)

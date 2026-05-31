@@ -1,4 +1,4 @@
-import { defineStore } from 'pinia';
+import { defineStore, acceptHMRUpdate } from 'pinia';
 import { ref } from 'vue';
 
 export interface NoticeButton {
@@ -29,3 +29,5 @@ export const useNoticeStore = defineStore('notice', () => {
 
   return { isVisible, message, buttons, showNotice, dismiss };
 });
+
+

@@ -1,3 +1,4 @@
+<!-- PlannerView -->
 <script setup lang="ts">
 import { ref, computed, reactive } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
@@ -9,11 +10,14 @@ import TaskSidebar from '../components/TaskSidebar.vue';
 import ScheduleModal from '../components/ScheduleModal.vue';
 
 
-const activeTemplates = computed(() => taskStore.activeTemplates);
+const upcomingTemplates = computed(() => taskStore.upcomingTemplates);
+const pendingTemplates = computed(() => taskStore.pendingTemplates);
 const archivedTemplates = computed(() => taskStore.archivedTemplates);
 
+
 const collapsed = reactive({
-    active: false,
+    upcoming: false,
+    pending: false,
     archive: true // Hide archive by default
 });
 
@@ -60,16 +64,25 @@ const allTemplates = computed(() => Object.values(taskStore.templates));
     <TaskCreator default-recurrence="ghost" :default-pinned="true" />
 
     <div class="templates-list">
-      <!-- Section 1: Active Templates -->
+        <!-- Section 1: Upcoming (Commitments) -->
       <div class="task-section">
-        <h3 class="section-title collapsible" @click="collapsed.active = !collapsed.active">
-          <span class="material-icons chevron" :class="{ rotated: collapsed.active }">expand_more</span>
-          Active Templates
+        <h3 class="section-title collapsible" @click="collapsed.upcoming = !collapsed.upcoming">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.upcoming }">expand_more</span>
+          Upcoming
         </h3>
-        <TaskList v-if="!collapsed.active" :templates="activeTemplates" @edit-task="openEditModal" @schedule="handleSchedule" />
+        <TaskList v-if="!collapsed.upcoming" :templates="upcomingTemplates" @edit-task="openEditModal" @schedule="handleSchedule" />
       </div>
 
-      <!-- Section 2: Archived Templates (NEW) -->
+      <!-- --- WHAT CHANGED: NEW Section for Pending --- -->
+      <div class="task-section" v-if="pendingTemplates.length > 0" style="margin-top: 25px;">
+        <h3 class="section-title collapsible" @click="collapsed.pending = !collapsed.pending">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.pending }">expand_more</span>
+          Pending
+        </h3>
+        <TaskList v-if="!collapsed.pending" :templates="pendingTemplates" @edit-task="openEditModal" @schedule="handleSchedule" />
+      </div>
+
+      <!-- Section 3: Archived Templates -->
       <div class="task-section" v-if="archivedTemplates.length > 0" style="margin-top: 40px; opacity: 0.7;">
         <h3 class="section-title collapsible" @click="collapsed.archive = !collapsed.archive">
           <span class="material-icons chevron" :class="{ rotated: collapsed.archive }">expand_more</span>

@@ -23,6 +23,7 @@
         "width": 700,
         "height": 250,
         "transparent": true,
+        "focus": false,
         "decorations": false,
         "shadow": false,
         "alwaysOnTop": true,

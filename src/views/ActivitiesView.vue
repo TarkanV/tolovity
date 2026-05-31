@@ -1,3 +1,5 @@
+
+<!-- ActivitiesView.vue -->
 <script setup lang="ts">
 import { ref, computed, reactive } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
@@ -49,11 +51,28 @@ const pinnedGhosts = computed(() => taskStore.getPinnedGhosts());
 const dailyTodo = computed(() => dailyInstances.value.filter(i => i.status !== 'completed'));
 const dailyCompleted = computed(() => dailyInstances.value.filter(i => i.status === 'completed'));
 
+// 1. Strict Tasks: High commitment, generate overdue/fail status.
+const dailyStrict = computed(() => {
+    return dailyInstances.value.filter(inst => {
+        const template = taskStore.templates[inst.templateId];
+        return inst.status !== 'completed' && !template?.lenientMode;
+    });
+});
+
+// 2. Lenient Tasks: "Do from time to time", no pressure.
+const dailyLenient = computed(() => {
+    return dailyInstances.value.filter(inst => {
+        const template = taskStore.templates[inst.templateId];
+        return inst.status !== 'completed' && template?.lenientMode;
+    });
+});
+
 
 const collapsed = reactive({
     overdue: false,
     daily: false,
     completed: true, // Start completed as collapsed to save space
+    lenient: true,
     ghosts: false
 });
 
@@ -112,13 +131,22 @@ function goToToday() {
       
 
       <!-- Section 1: Today's Tasks -->
-      <div class="task-section">
-        
+       <div class="task-section" v-if="dailyStrict.length > 0 || (dailyStrict.length === 0 && dailyLenient.length === 0)">
         <h3 class="section-title collapsible" @click="collapsed.daily = !collapsed.daily">
           <span class="material-icons chevron" :class="{ rotated: collapsed.daily }">expand_more</span>
           {{ activeDate === taskStore.currentLogicalDate ? "Today's Plan" : "Daily Plan" }}
         </h3>
-           <TaskList  v-if="!collapsed.daily" :instances="dailyTodo" @edit-task="handleEdit"/>
+        <!-- WHAT CHANGED: Now binds to dailyStrict -->
+        <TaskList v-if="!collapsed.daily" :instances="dailyStrict" @edit-task="handleEdit"/>
+      </div>
+
+      <!-- --- WHAT CHANGED: NEW Section for Lenient/Optional tasks --- -->
+      <div class="task-section" v-if="dailyLenient.length > 0">
+        <h3 class="section-title collapsible" @click="collapsed.lenient = !collapsed.lenient">
+          <span class="material-icons chevron" :class="{ rotated: collapsed.lenient }">expand_more</span>
+          Optional / Lenient
+        </h3>
+        <TaskList v-if="!collapsed.lenient" :instances="dailyLenient" @edit-task="handleEdit"/>
       </div>
       <!-- Section 2: Overdue Tasks -->
         <div 

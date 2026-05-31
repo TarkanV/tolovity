@@ -12,6 +12,9 @@
     "core:window:allow-hide",
     "core:event:allow-listen",
     "core:window:allow-current-monitor",
-    "core:window:allow-set-position"
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-focusable"
   ]
 }

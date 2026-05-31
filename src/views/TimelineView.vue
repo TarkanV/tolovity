@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
-import { getMonthLabel, getWeekStartLabel, getDayLabel, secondsToShortString } from '../utils/timeUtils';
+import { getMonthLabel, getWeekStartLabel, getDayLabel, formatDurationHHMM } from '../utils/timeUtils';
 
 const taskStore = useTaskStore();
 
@@ -17,10 +17,31 @@ function toggleDay(dateStr: string) {
     }
 }
 
+
+interface DayGroup {
+    totalTime: number;
+    slackTime: number; // No longer lazy/missing
+    instances: any[];
+}
+
+interface WeekGroup {
+    totalTime: number;
+    slackTime: number;
+    days: Record<string, DayGroup>;
+}
+
+interface MonthGroup {
+    totalTime: number;
+    slackTime: number;
+    weeks: Record<string, WeekGroup>;
+}
+
+type GroupedTimeline = Record<string, MonthGroup>;
+
 // --- DATA GROUPING LOGIC ---
 // We build a nested tree: Month -> Week -> Day -> Instances
-const groupedTimeline = computed(() => {
-    const tree: Record<string, { totalTime: number, weeks: Record<string, { totalTime: number, days: Record<string, { totalTime: number, instances: any[] }> }> }> = {};
+const groupedTimeline = computed<GroupedTimeline>(() => {
+    const tree: GroupedTimeline = {};
 
     // 1. Get all instances, sort from newest to oldest
     const allInstances = Object.values(taskStore.instances).sort((a, b) => b.date.localeCompare(a.date));
@@ -37,14 +58,26 @@ const groupedTimeline = computed(() => {
         const dayLabel = inst.date;
 
         // Ensure Month exists
-        if (!tree[monthLabel]) tree[monthLabel] = { totalTime: 0, weeks: {} };
+        if (!tree[monthLabel]) {
+            tree[monthLabel] = { totalTime: 0, slackTime: 0, weeks: {} };
+        }
 
         // Ensure Week exists
-        if (!tree[monthLabel].weeks[weekLabel]) tree[monthLabel].weeks[weekLabel] = { totalTime: 0, days: {} };
+         if (!tree[monthLabel].weeks[weekLabel]) {
+            tree[monthLabel].weeks[weekLabel] = { totalTime: 0, slackTime: 0, days: {} };
+        }
 
         // Ensure Day exists
         if (!tree[monthLabel].weeks[weekLabel].days[dayLabel]) {
-            tree[monthLabel].weeks[weekLabel].days[dayLabel] = { totalTime: 0, instances: [] };
+            const daySlack = taskStore.dailyMetrics[dayLabel]?.slack || 0;
+            tree[monthLabel].weeks[weekLabel].days[dayLabel] = { 
+                totalTime: 0, 
+                slackTime: daySlack, 
+                instances: [] 
+            };
+            // Propagate slack up the tree
+            tree[monthLabel].slackTime += daySlack;
+            tree[monthLabel].weeks[weekLabel].slackTime += daySlack;
         }
 
         // Add instance and tally times
@@ -81,7 +114,7 @@ function getStatusClass(status: string) {
             <div v-for="(monthData, monthLabel) in groupedTimeline" :key="monthLabel" class="month-block">
                 <div class="month-header">
                     <h3>{{ monthLabel }}</h3>
-                    <span class="time-badge main-badge">{{ secondsToShortString(monthData.totalTime) || '0m' }}</span>
+                    <span class="time-badge main-badge">{{ formatDurationHHMM(monthData.totalTime) || '0m' }}</span>
                 </div>
 
                 <!-- WEEK BLOCK -->
@@ -90,7 +123,7 @@ function getStatusClass(status: string) {
                     <div v-for="(weekData, weekLabel) in monthData.weeks" :key="weekLabel" class="week-block">
                         <div class="week-header">
                         <h4>{{ weekLabel }}</h4>
-                        <span class="time-badge sub-badge">{{ secondsToShortString(weekData.totalTime) || '0m' }}</span>
+                        <span class="time-badge sub-badge">{{ formatDurationHHMM(weekData.totalTime) || '0m' }}</span>
                     </div>
 
                       <!-- DAY BLOCK -->
@@ -106,9 +139,17 @@ function getStatusClass(status: string) {
                                         </span>
                                         <span>{{ getDayLabel(dayDate) }}</span>
                                     </div>
-                                    <span class="time-badge day-badge">{{ secondsToShortString(dayData.totalTime) ||
-                                        '0m'
-                                        }}</span>
+
+                                    <div class="day-metrics">
+                                        <span v-if="dayData.slackTime > 0" class="time-badge slack-badge" title="Daily Slacking Total">
+                                            <span class="material-icons" style="font-size: 14px; margin-right: 4px;">running_with_errors</span>
+                                            {{ formatDurationHHMM(dayData.slackTime) }}
+                                        </span>
+                                        <span class="time-badge day-badge">
+                                            {{ formatDurationHHMM(dayData.totalTime) || '0m' }}
+                                        </span>
+                                    </div>
+                                  
                                 </div>
 
                                 <!-- EXPANDED ACTIVITIES LIST -->
@@ -117,7 +158,7 @@ function getStatusClass(status: string) {
                                         <span class="activity-title">{{ inst.title }}</span>
 
                                         <div class="activity-meta">
-                                            <span class="activity-time">{{ secondsToShortString(inst.timeSpent) || '0m'
+                                            <span class="activity-time">{{ formatDurationHHMM(inst.timeSpent) || '0m'
                                                 }}</span>
                                             <span class="status-badge" :class="getStatusClass(inst.status)">
                                                 {{ inst.status.toUpperCase() }}
@@ -264,6 +305,20 @@ function getStatusClass(status: string) {
     padding: 12px 16px;
     cursor: pointer;
     transition: background-color 0.2s;
+}
+
+
+.day-metrics {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+}
+
+.slack-badge {
+    background: rgba(247, 118, 142, 0.15);
+    color: #f7768e;
+    border: 1px solid rgba(247, 118, 142, 0.4);
+    font-size: 0.85rem; /* Slightly smaller than task time */
 }
 
 .day-header:hover {

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useSettingsStore, SETTINGS_SCHEMA, type SettingDefinition } from '../stores/settingsStore';
+import { playSound } from '../utils/audioManager'; // --- ADD THIS
+
+import TimeInputField from '../components/TimeInputField.vue';
 
 const settingsStore = useSettingsStore();
 
@@ -45,16 +48,34 @@ const groupedSettings = computed(() => {
 
 
               <!-- 2. NEW: SELECT DROPDOWN -->
-              <select 
-                v-else-if="setting.type === 'select'" 
+               <div v-else-if="setting.type === 'select'" class="input-with-action">
+              <select  
                 v-model="settingsStore.config[setting.id]"
                 class="control-input"
-              >
+                @change="setting.group === 'Audio' ? playSound(settingsStore.config[setting.id] as string) : null"
+                >
                 <option v-for="opt in setting.options" :key="opt.value" :value="opt.value">
                   {{ opt.label }}
                 </option>
               </select>
-
+               <button 
+                v-if="setting.group === 'Audio' && settingsStore.config[setting.id]"
+                    class="action-btn-small"
+                    @click="playSound(settingsStore.config[setting.id] as string)"
+                    title="Preview Sound"
+                >
+                    <span class="material-icons">volume_up</span>
+                </button>
+                </div>
+               <TimeInputField 
+                v-else-if="setting.type === 'duration'"
+                :model-value="(settingsStore.config[setting.id] as number)"
+                @update:model-value="(settingsStore.config as any)[setting.id] = $event"
+                :label="setting.label"
+                :unit="setting.unit"
+                :min="setting.min"
+                :max="setting.max"
+              />
               <!-- NUMBER: Render a number input with min/max -->
               <input v-else-if="setting.type === 'number'" type="number"
                 v-model.number="settingsStore.config[setting.id]" :id="setting.id" :min="setting.min" :max="setting.max"
@@ -226,6 +247,38 @@ input:checked+.slider:before {
   transform: translateX(20px);
   background-color: #000;
 }
+
+
+.input-with-action {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+}
+
+.action-btn-small {
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    color: var(--accent-primary);
+    border-radius: 6px;
+    width: 38px;
+    height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.2s;
+    flex-shrink: 0;
+}
+
+.action-btn-small:hover {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--accent-primary);
+}
+
+.action-btn-small .material-icons {
+    font-size: 20px;
+}
 </style>
 
 <style>
@@ -233,5 +286,6 @@ input:checked+.slider:before {
 .main-content:has(.settings-content) {
   padding-right: 5px !important;
   margin: 0 !important;
+  color : hsl(0, 0%, 23%);
 }
 </style>

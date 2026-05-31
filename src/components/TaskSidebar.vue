@@ -174,7 +174,7 @@ async function handleSave() {
     top: 0;
     right: 0;
     bottom: 0;
-    width: 520px;
+    width: 550px;
     max-width: 90vw;
     background: var(--bg-secondary);
     border-left: 1px solid var(--border-color);

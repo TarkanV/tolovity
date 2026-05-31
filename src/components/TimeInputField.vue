@@ -1,28 +1,40 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
-import { parseTimeString, secondsToShortString } from '../utils/timeUtils';
+import { parseTimeString, unitToShortString } from '../utils/timeUtils';
 import TimePickerModal from './TimePickerModal.vue';
 
 const props = defineProps<{
-    modelValue: number; // Vue's standard prop for v-model
+    modelValue: number;
     label: string;
+    // --- WHAT CHANGED: Added unit and constraint props ---
+    unit?: 'seconds' | 'minutes' | 'days'; 
+    min?: number;
+    max?: number;
 }>();
 
 const emit = defineEmits(['update:modelValue']);
 
-const displayString = ref(secondsToShortString(props.modelValue));
+const displayString = ref("");
+
+
 const isModalOpen = ref(false);
 
 // Keep string in sync if the parent changes the value externally
 watch(() => props.modelValue, (newVal) => {
-  displayString.value = secondsToShortString(newVal || 0);
+    displayString.value = unitToShortString(newVal || 0, props.unit || 'seconds');
 }, { immediate: true });
 
 // When user finishes typing in the text box
 function handleBlur() {
-    const seconds = parseTimeString(displayString.value);
-    displayString.value = secondsToShortString(seconds); // Clean up the text
-    emit('update:modelValue', seconds); // Tell parent about the new value
+    // Parse using the specific unit scale (e.g., typing "30s" in minutes mode results in 0.5)
+    let value = parseTimeString(displayString.value, props.unit || 'seconds');
+
+    // Apply constraints in the scaled unit
+    if (props.min !== undefined && value < props.min) value = props.min;
+    if (props.max !== undefined && props.max > 0 && value > props.max) value = props.max;
+
+    displayString.value = unitToShortString(value, props.unit || 'seconds');
+    emit('update:modelValue', value);
 }
 
 // When user saves from the advanced modal

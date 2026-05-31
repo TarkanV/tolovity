@@ -38,11 +38,27 @@ function toggleDay(dayNumber: number) {
 <template>
     <div class="form-fields-container">
         <!-- Replace the old v-model lines with these "Safe" bindings -->
-
+        
 
          <div class="form-row">
             <TimeInputField :model-value="formData.estimatedTime ?? 0"
                 @update:model-value="formData.estimatedTime = $event" label="Estimate" />
+                <div class="form-group">
+            <label>Overdue Behavior</label>
+            <div class="form-row">
+                <label class="checkbox-label" title="Lenient Mode">
+                <input type="checkbox" v-model="formData.lenientMode" />
+                No Overdue
+            </label>
+            
+            <label class="checkbox-label" :class="{ 'disabled': !formData.lenientMode }" title=" Don't delete if missed">
+                <!-- WHAT CHANGED: Keep instances is disabled unless Lenient is checked -->
+                <input type="checkbox" v-model="formData.keepInstances" :disabled="!formData.lenientMode" />
+                Keep Instances
+            </label>
+            </div>
+        </div>
+
         </div>
         
         
@@ -65,15 +81,22 @@ function toggleDay(dayNumber: number) {
         
         </div>
 
-        <div class="form-group">
-            <label>Schedule / Recurrence</label>
-            <select v-model="formData.recurrenceType">
-                <option value="ghost">Ghost / Backlog (Floating)</option>
-                <option value="none">One Time (On Specific Date)</option>
-                <option value="daily">Daily</option>
-                <option value="weekly">Weekly</option>
-                <option value="every_x_days">Every X Days</option>
-            </select>
+        <div class="form-row">
+            <div class="form-group">
+                <label>Schedule / Recurrence</label>
+                <select v-model="formData.recurrenceType">
+                    <option value="ghost">Ghost / Backlog (Floating)</option>
+                    <option value="none">One Time (On Specific Date)</option>
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                    <option value="every_x_days">Every X Days</option>
+                </select>
+            </div>
+            <div class="form-group" v-if="formData.recurrenceType !== 'ghost'">
+                <label>Start Date (Locked after creation)</label>
+                <!-- WHAT CHANGED: Added :disabled="!!formData.id" -->
+                <input v-model="formData.scheduledDate" type="date" :disabled="!!formData.id" />
+            </div>
         </div>
 
         <div class="form-group"
@@ -81,7 +104,7 @@ function toggleDay(dayNumber: number) {
             <label>Repeat Interval (e.g., Every 2 weeks)</label>
             <input v-model.number="formData.recurrenceInterval" type="number" min="1" />
         </div>
-
+        
         <div class="form-group" v-if="formData.recurrenceType === 'weekly'">
             <label>Days of the Week</label>
             <div class="day-toggles">
@@ -92,11 +115,7 @@ function toggleDay(dayNumber: number) {
             </div>
         </div>
 
-        <div class="form-group" v-if="formData.recurrenceType !== 'ghost'">
-            <label>Start Date (Locked after creation)</label>
-            <!-- WHAT CHANGED: Added :disabled="!!formData.id" -->
-            <input v-model="formData.scheduledDate" type="date" :disabled="!!formData.id" />
-        </div>
+        
 
         <div class="form-group" v-if="formData.recurrenceType === 'ghost'">
             <label>Pin to Day View? (Show Coach this task today)</label>
@@ -107,22 +126,7 @@ function toggleDay(dayNumber: number) {
             </button>
         </div>
 
-        <div class="form-group">
-            <label>Overdue Behavior</label>
-            <div class="form-row">
-                <label class="checkbox-label" title="Lenient Mode">
-                <input type="checkbox" v-model="formData.lenientMode" />
-                No Overdue
-            </label>
-            
-            <label class="checkbox-label" :class="{ 'disabled': !formData.lenientMode }" title=" Don't delete if missed">
-                <!-- WHAT CHANGED: Keep instances is disabled unless Lenient is checked -->
-                <input type="checkbox" v-model="formData.keepInstances" :disabled="!formData.lenientMode" />
-                Keep Past Instances
-            </label>
-            </div>
-        </div>
-
+        
 
     </div>
 </template>

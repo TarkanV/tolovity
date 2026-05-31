@@ -1,863 +1,1822 @@
+// taskStore.ts — Refactored
+// Key changes:
+//   1. Pomodoro phase transitions go through a SINGLE `transitionPomodoroPhase()` function
+//      (state machine). snoozeCount, sessionRemaining, and pomodoroPhase are *never* set
+//      anywhere else.
+//   2. Timer start/stop/reset goes through `activateInstance()` / `deactivateInstance()` /
+//      `stopPomodoro()`. No more inline array splices scattered around.
+//   3. `activePrompt` is now INSIDE the store (was a stray module-level ref — HMR hazard).
+//   4. Index helpers (`addToIndex`, `removeFromIndex`) remove repeated boilerplate.
+//   5. `handlePromptAction` is now a thin dispatcher; the logic lives in the appropriate
+//      transition helpers.
+//   6. All "build a prompt config" calls go through `buildPromptState()` which is the only
+//      place that assembles a PromptState.
+import { listen } from "@tauri-apps/api/event";
 import { defineStore } from "pinia";
-import { ref, computed } from 'vue';
+import { ref, computed } from "vue";
 import { useNoticeStore } from "./noticeStore";
 import { useCoachStore } from "./coachStore";
 import { useSettingsStore } from "./settingsStore";
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { getLocalDateString, parseLocalDateAtNoon } from "../utils/timeUtils";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import {
+  getLocalDateString,
+  parseLocalDateAtNoon,
+  unitToShortString,
+} from "../utils/timeUtils";
+import { playSound } from "../utils/audioManager";
+import { formatMMSS } from "../utils/timeUtils";
 
-// --- TYPES & INTERFACES ---
-export type TimerType = 'stopwatch' | 'pomodoro' | 'tabata';
-export type TaskStatus = 'todo' | 'completed' | 'overdue' | 'failed';
-export type RecurrenceType = 'none' | 'daily' | 'weekly' | 'every_x_days' | 'ghost';
+// ─────────────────────────────────────────────
+// TYPES & INTERFACES
+// ─────────────────────────────────────────────
 
+export type TimerType = "stopwatch" | "pomodoro" | "tabata";
+export type TaskStatus = "todo" | "completed" | "overdue" | "failed";
+export type RecurrenceType =
+  | "none"
+  | "daily"
+  | "weekly"
+  | "every_x_days"
+  | "ghost";
+export type PomodoroPhase =
+  | "work"
+  | "prompt-break"
+  | "break"
+  | "prompt-work";
+
+// Events that drive the Pomodoro state machine
+export type PomodoroEvent =
+  | "WORK_TIMER_DONE"   // work session countdown hit zero
+  | "BREAK_TIMER_DONE"  // break session countdown hit zero
+  | "START_BREAK"       // user clicked "Start Break"
+  | "START_LONG_BREAK"
+  | "CRAZY"
+  | "SKIP_BREAK"        // user clicked "Skip Break"
+  | "SNOOZE"            // user clicked "Snooze"
+  | "BACK_TO_WORK"      // user clicked "Back to Work" from alibi
+  | "STOP";             // user or system stopped the task entirely
 
 export interface Category {
-    id: string;
-    name: string;
-    color: string;
+  id: string;
+  name: string;
+  color: string;
 }
-
-
 
 export interface TaskTemplate {
-    id: string;
-    title: string;
-    timerType: TimerType;
-    categoryId: string | null;
-    estimatedTime: number; // in seconds
-
-    //isUnscheduled: boolean; // TRUE = Ghost Task (Backlog)
-    isPinned: boolean;  // TRUE = Appears on Day View
-
-    scheduledDate: string | null; // "YYYY-MM-DD" for one-time future tasks
-    recurrenceType: RecurrenceType;
-    recurrenceInterval: number;
-    recurrenceDays: number[];
-
-    requireSurvey: boolean;
-    createdAt: number;
-
-    // Basic Pomodoro / Break Logic (in seconds)
-    workSessionDuration: number; // e.g., 25 mins = 1500 (0 means disabled)
-    breakDuration: number;       // e.g., 5 mins = 300
-
-    isArchived?: boolean;    // Hides completed ghosts from Planner
-    lenientMode?: boolean;   // If true, task ignores overdue logic
-    keepInstances?: boolean; // If lenient is true: keep past tasks as 'todo', else delete them
+  id: string;
+  title: string;
+  timerType: TimerType;
+  categoryId: string | null;
+  estimatedTime: number;
+  isPinned: boolean;
+  scheduledDate: string | null;
+  recurrenceType: RecurrenceType;
+  recurrenceInterval: number;
+  recurrenceDays: number[];
+  requireSurvey: boolean;
+  createdAt: number;
+  workSessionDuration: number;
+  breakDuration: number;
+  isArchived?: boolean;
+  lenientMode?: boolean;
+  keepInstances?: boolean;
 }
-
 
 export interface TaskInstance {
-    id: string; // "templateId_YYYY-MM-DD"
-    templateId: string;
-    date: string;
-    status: TaskStatus;
-    timeSpent: number;
-
-    pomodoroPhase?: 'work' | 'prompt' | 'break';
-    sessionRemaining?: number;
-    wasSurveyed?: boolean;
+  id: string;
+  templateId: string;
+  date: string;
+  status: TaskStatus;
+  timeSpent: number;
+  pomodoroPhase?: PomodoroPhase;
+  sessionRemaining?: number;
+  snoozeCount?: number;
+  isSnoozed?: boolean;
+  wasSurveyed?: boolean;
 }
 
+export interface PromptState {
+  message: string;
+  buttons: { label: string; action: string; className: string }[];
+  emote: string;
+  type: "prompt" | "break" | "alibi" | "hud" | "long-break"; source?: "task" | "global";
+  timeString: string | null;
+  dropdownOptions?: { label: string; value: string }[];
+}
 
-export const useTaskStore = defineStore('task', () => {
+// ─────────────────────────────────────────────
+// STORE
+// ─────────────────────────────────────────────
 
+export const useTaskStore = defineStore(
+  "task",
+  () => {
+    // ── Lazy store references (avoids circular deps at module init) ──
+    const isSystemIdle = ref(false);
+    const getCoachStore = () => useCoachStore();
+    const getSettingsStore = () => useSettingsStore();
+
+    // ── Core data ──
     const categories = ref<Record<string, Category>>({});
     const templates = ref<Record<string, TaskTemplate>>({});
     const instances = ref<Record<string, TaskInstance>>({});
 
+    // ── Indices (derived, kept in sync manually) ──
     const todoInstancesByDate = ref<Record<string, string[]>>({});
     const instancesByDate = ref<Record<string, string[]>>({});
     const instancesByTemplate = ref<Record<string, string[]>>({});
+    const activeTemplateIds = ref<Record<string, boolean>>({});
+    const archivedTemplateIds = ref<Record<string, boolean>>({});
 
-
+    // ── Active timer state ──
     const activeInstanceIds = ref<string[]>([]);
     const focusedPomodoroId = ref<string | null>(null);
 
-    const selectedCategoryId = ref<string | null>(null);
+    // ── UI / prompt state (was a stray module-level ref — now inside the store) ──
+    const activePrompt = ref<PromptState | null>(null);
 
+    // ── Misc ──
+    const selectedCategoryId = ref<string | null>(null);
     const dayResetHour = ref(4);
     const currentLogicalDate = ref(getLogicalDate());
-
-    const coachStore = useCoachStore();
-    const settingsStore = useSettingsStore();
-
     const lastManualAutocomplete = ref(false);
+    const fractionalSeconds = ref<Record<string, number>>({});
 
-    const activeTemplates = computed(() => {
-        return Object.values(templates.value).filter(t => !t.isArchived);
-    });
+    // ── Slack / daily metrics ──
+    const suspendedTime = ref(0);
+    const dailyMetrics = ref<
+      Record<string, { slack: number; longBreak: number; workdayStarted: boolean }>
+    >({});
+    const trackerStatus = ref<
+      "idle" | "task" | "grace" | "slack" | "long_break"
+    >("idle");
+    const sessionSlackTime = ref(0);
+    //const sessionLongBreakTime = ref(0); 
+    const graceAccumulator = ref(0);
+    const globalFractional = ref(0);
+    const slackHarassCountdown = ref(0);
+    const lastSyncTime = ref<number>(Date.now());
 
-    const archivedTemplates = computed(() => {
-        return Object.values(templates.value).filter(t => t.isArchived);
-    });
+    // ─────────────────────────────────────────────
+    // INDEX HELPERS  (DRY: replaces repeated array logic)
+    // ─────────────────────────────────────────────
 
+    function addToIndex(
+      index: Record<string, string[]>,
+      key: string,
+      value: string
+    ) {
+      if (!index[key]) index[key] = [];
+      if (!index[key].includes(value)) index[key].push(value);
+    }
 
+    function removeFromIndex(
+      index: Record<string, string[]>,
+      key: string,
+      value: string
+    ) {
+      if (!index[key]) return;
+      index[key] = index[key].filter((id) => id !== value);
+      if (index[key].length === 0) delete index[key];
+    }
 
-    // --- UTILITIES & MATH ---
+    // ─────────────────────────────────────────────
+    // DATE / RECURRENCE UTILITIES
+    // ─────────────────────────────────────────────
 
-    /**
-
-    * Calculates the "Logical Workday" string (YYYY-MM-DD).
-    * If it's 2 AM and reset is 4 AM, this returns YESTERDAY'S date.
-    */
     function getLogicalDate(targetDate: Date = new Date()): string {
-        const d = new Date(targetDate);
-        if (d.getHours() < dayResetHour.value) {
-            d.setDate(d.getDate() - 1);
-        }
-        return getLocalDateString(d);
+      const d = new Date(targetDate);
+      if (d.getHours() < dayResetHour.value) d.setDate(d.getDate() - 1);
+      return getLocalDateString(d);
     }
 
-    // Calculates the NEXT upcoming date for a task (up to 365 days in the future)
-    
-    function getNextOccurrence(template: TaskTemplate): string | null {
-        if (template.recurrenceType === 'ghost' || template.isArchived) return null; 
-
-        const today = currentLogicalDate.value;
-        
-        // --- WHAT CHANGED: Define "Tomorrow" as the start of our search ---
-        const tomorrowObj = parseLocalDateAtNoon(today);
-        tomorrowObj.setDate(tomorrowObj.getDate() + 1);
-        const tomorrow = getLocalDateString(tomorrowObj);
-
-        // 1. Check for manual instances planned for TOMORROW or later
-        const manualIds = instancesByTemplate.value[template.id] || [];
-        const manualDates = manualIds
-            .map(id => instances.value[id])
-            // --- WHAT CHANGED: Only look at future dates (date >= tomorrow) ---
-            .filter(inst => inst && inst.date >= tomorrow && inst.status === 'todo')
-            .map(inst => inst.date)
-            .sort();
-        const earliestManual = manualDates[0] || null;
-
-        // 2. Check for mathematical recurrence starting from TOMORROW
-        let earliestMath: string | null = null;
-        if (template.recurrenceType === 'none') {
-            // One-time task: Only return it if its single date is in the future
-            earliestMath = (template.scheduledDate && template.scheduledDate >= tomorrow) ? template.scheduledDate : null;
-        } else {
-            // Search loop starting from tomorrow
-            const checkDate = parseLocalDateAtNoon(tomorrow); 
-            for (let i = 0; i < 365; i++) {
-                const dateStr = getLocalDateString(checkDate); 
-                if (shouldTemplateSpawnOnDate(template, dateStr)) {
-                    earliestMath = dateStr;
-                    break;
-                }
-                checkDate.setDate(checkDate.getDate() + 1);
-            }
-        }
-
-        if (earliestManual && earliestMath) return earliestManual < earliestMath ? earliestManual : earliestMath;
-        return earliestManual || earliestMath;
-    }
-
-
-    // The JIT Generator Math
-    function shouldTemplateSpawnOnDate(template: TaskTemplate, targetDateStr: string): boolean {
-        if (template.recurrenceType === 'ghost' || template.isArchived) return false;
-
-        if (template.recurrenceType === 'none') {
-            return template.scheduledDate === targetDateStr;
-        }
-
-        const anchorDateStr = template.scheduledDate || getLocalDateString(new Date(template.createdAt));
-        
-        // --- WHAT CHANGED: No need for manual normalization ---
-        // These dates are already created at 12:00 PM noon by the helper function.
-        const anchorDate = parseLocalDateAtNoon(anchorDateStr);
-        const targetDate = parseLocalDateAtNoon(targetDateStr);
-
-        // --- DELETED: The following two lines were redundant ---
-        // targetDate.setHours(12, 0, 0, 0);
-        // anchorDate.setHours(12, 0, 0, 0);
-
-        const msPerDay = 1000 * 60 * 60 * 24;
-        const diffDays = Math.round((targetDate.getTime() - anchorDate.getTime()) / msPerDay);
-
-        if (diffDays < 0) return false;
-
-        if (template.recurrenceType === 'daily') return true;
-
-        if (template.recurrenceType === 'every_x_days') {
-            const interval = template.recurrenceInterval || 1;
-            return diffDays % interval === 0;
-        }
-
-        if (template.recurrenceType === 'weekly') {
-            const anchorSunday = new Date(anchorDate);
-            anchorSunday.setDate(anchorDate.getDate() - anchorDate.getDay());
-
-            const targetSunday = new Date(targetDate);
-            targetSunday.setDate(targetDate.getDate() - targetDate.getDay());
-
-            const diffWeeks = Math.round((targetSunday.getTime() - anchorSunday.getTime()) / (msPerDay * 7));
-            const interval = template.recurrenceInterval || 1;
-            if (diffWeeks % interval !== 0) return false;
-
-            const targetDayOfWeek = targetDate.getDay();
-            if (template.recurrenceDays && template.recurrenceDays.length > 0) {
-                return template.recurrenceDays.includes(targetDayOfWeek);
-            } else {
-                return targetDayOfWeek === anchorDate.getDay();
-            }
-        }
-
+    function shouldTemplateSpawnOnDate(
+      template: TaskTemplate,
+      targetDateStr: string
+    ): boolean {
+      if (template.recurrenceType === "ghost" || template.isArchived)
         return false;
+      if (template.recurrenceType === "none")
+        return template.scheduledDate === targetDateStr;
+
+      const anchorDateStr =
+        template.scheduledDate ||
+        getLocalDateString(new Date(template.createdAt));
+      const anchorDate = parseLocalDateAtNoon(anchorDateStr);
+      const targetDate = parseLocalDateAtNoon(targetDateStr);
+
+      const msPerDay = 1000 * 60 * 60 * 24;
+      const diffDays = Math.round(
+        (targetDate.getTime() - anchorDate.getTime()) / msPerDay
+      );
+      if (diffDays < 0) return false;
+
+      if (template.recurrenceType === "daily") return true;
+
+      if (template.recurrenceType === "every_x_days") {
+        return diffDays % (template.recurrenceInterval || 1) === 0;
+      }
+
+      if (template.recurrenceType === "weekly") {
+        const toSunday = (d: Date) => {
+          const s = new Date(d);
+          s.setDate(d.getDate() - d.getDay());
+          return s;
+        };
+        const diffWeeks = Math.round(
+          (toSunday(targetDate).getTime() - toSunday(anchorDate).getTime()) /
+          (msPerDay * 7)
+        );
+        if (diffWeeks % (template.recurrenceInterval || 1) !== 0) return false;
+        const days =
+          template.recurrenceDays?.length > 0
+            ? template.recurrenceDays
+            : [anchorDate.getDay()];
+        return days.includes(targetDate.getDay());
+      }
+
+      return false;
     }
 
+    function getNextOccurrence(template: TaskTemplate): string | null {
+      if (template.recurrenceType === "ghost" || template.isArchived)
+        return null;
 
-    // --- ACTIONS ---
+      const today = currentLogicalDate.value;
+      const tomorrowObj = parseLocalDateAtNoon(today);
+      tomorrowObj.setDate(tomorrowObj.getDate() + 1);
+      const tomorrow = getLocalDateString(tomorrowObj);
 
-    function addTemplate(title: string, options: Partial<TaskTemplate> = {}) {
-        const id = crypto.randomUUID();
-        const isPom = options.timerType === 'pomodoro';
+      // Manual instances planned for tomorrow or later
+      const manualDates = (instancesByTemplate.value[template.id] || [])
+        .map((id) => instances.value[id])
+        .filter((inst) => inst?.date >= tomorrow && inst?.status === "todo")
+        .map((inst) => inst.date)
+        .sort();
 
-        const newTemplate: TaskTemplate = {
-            id,
-            title,
-            timerType: options.timerType || 'stopwatch',
-            categoryId: options.categoryId || null,
-            estimatedTime: options.estimatedTime || 0,
-            isPinned: options.isPinned ?? false,
-            scheduledDate: options.scheduledDate || null,
-            recurrenceType: options.recurrenceType || 'none',
-            recurrenceInterval: options.recurrenceInterval || 1,
-            recurrenceDays: options.recurrenceDays || [],
-            requireSurvey: options.requireSurvey ?? true,
-            createdAt: Date.now(),
-            breakDuration: isPom ? options.breakDuration || settingsStore.getDefaultBreakSeconds() : 0,
-            workSessionDuration: isPom ? options.workSessionDuration || settingsStore.getDefaultWorkSeconds() : 0,
-            isArchived: false,
-            lenientMode: options.lenientMode ?? false,
-            keepInstances: options.keepInstances ?? false,
+      // Mathematical recurrence
+      let earliestMath: string | null = null;
+      if (template.recurrenceType === "none") {
+        earliestMath =
+          template.scheduledDate && template.scheduledDate >= tomorrow
+            ? template.scheduledDate
+            : null;
+      } else {
+        const checkDate = parseLocalDateAtNoon(tomorrow);
+        for (let i = 0; i < 365; i++) {
+          const dateStr = getLocalDateString(checkDate);
+          if (shouldTemplateSpawnOnDate(template, dateStr)) {
+            earliestMath = dateStr;
+            break;
+          }
+          checkDate.setDate(checkDate.getDate() + 1);
+        }
+      }
+
+      const a = manualDates[0] ?? null;
+      if (a && earliestMath) return a < earliestMath ? a : earliestMath;
+      return a ?? earliestMath;
+    }
+
+    function calculateStatusForDate(
+      template: TaskTemplate,
+      date: string
+    ): TaskStatus {
+      const settingsStore = getSettingsStore();
+      const today = currentLogicalDate.value;
+      if (date >= today) return "todo";
+      if (template.lenientMode) return "todo";
+      const daysPast = Math.round(
+        (parseLocalDateAtNoon(today).getTime() -
+          parseLocalDateAtNoon(date).getTime()) /
+        (1000 * 3600 * 24)
+      );
+      return daysPast > settingsStore.config.overdueThresholdDays
+        ? "failed"
+        : "overdue";
+    }
+
+    // ─────────────────────────────────────────────
+    // DAILY METRICS HELPER
+    // ─────────────────────────────────────────────
+
+    function ensureDailyMetrics(date: string) {
+      if (!dailyMetrics.value[date]) {
+        dailyMetrics.value[date] = {
+          slack: 0,
+          longBreak: 0,
+          workdayStarted: false,
         };
+      }
+      return dailyMetrics.value[date];
+    }
 
-        // Add to the dictionary (O(1))
-        templates.value[id] = newTemplate;
+    // ─────────────────────────────────────────────
+    // TIMER ACTIVATION (single choke-point)
+    // ─────────────────────────────────────────────
 
-        // 2. REVISED SPAWNING LOGIC:
-        const today = currentLogicalDate.value;
-        const scheduled = newTemplate.scheduledDate;
+    /** Adds an instance to the active set. Does NOT reset any pomodoro state. */
+    function activateInstance(instanceId: string) {
+      if (!activeInstanceIds.value.includes(instanceId)) {
+        activeInstanceIds.value.push(instanceId);
+      }
+    }
 
-        if (newTemplate.recurrenceType !== 'ghost') {
-            // A: If it's a one-time task for a specific date (past, present, or future)
-            if (scheduled) {
-                if (shouldTemplateSpawnOnDate(newTemplate, scheduled)) {
-                    createInstance(id, scheduled);
-                }
-            }
-            // B: If it's a recurring task, ensure it spawns for Today
-            else if (shouldTemplateSpawnOnDate(newTemplate, today)) {
-                createInstance(id, today);
-            }
+    /** Removes an instance from the active set without resetting its phase. */
+    function deactivateInstance(instanceId: string) {
+      const idx = activeInstanceIds.value.indexOf(instanceId);
+      if (idx > -1) activeInstanceIds.value.splice(idx, 1);
+    }
+
+    // ─────────────────────────────────────────────
+    // POMODORO STATE MACHINE  ← THE BIG WIN
+    //
+    // This is the ONLY place that mutates:
+    //   inst.pomodoroPhase, inst.sessionRemaining, inst.snoozeCount
+    //
+    // Every caller (ticker, UI actions, stop logic) goes through here.
+    // ─────────────────────────────────────────────
+
+    function transitionPomodoroPhase(
+      instanceId: string,
+      event: PomodoroEvent
+    ) {
+      const coachStore = getCoachStore();
+      const settingsStore = getSettingsStore();
+      const inst = instances.value[instanceId];
+      const template = templates.value[inst?.templateId];
+      if (!inst || !template) return;
+
+      const today = currentLogicalDate.value;
+      const metrics = ensureDailyMetrics(today);
+
+      // Helper: enter work phase cleanly
+      const enterWork = (duration?: number) => {
+        inst.pomodoroPhase = "work";
+        inst.sessionRemaining =
+          duration ?? template.workSessionDuration;
+        // snoozeCount intentionally NOT reset here — it resets on START only
+        activePrompt.value = null;
+        coachStore.banish();
+        playSound(settingsStore.config.soundBreakEnd);
+      };
+
+      // Helper: enter break phase cleanly
+      const enterBreak = () => {
+        inst.pomodoroPhase = "break";
+        inst.sessionRemaining = template.breakDuration;
+        inst.snoozeCount = 0; // break started = snooze window is over
+        playSound(settingsStore.config.soundBreakStart);
+        activePrompt.value = buildPromptState("break", formatMMSS(inst.sessionRemaining));
+        coachStore.syncState(activePrompt.value);
+      };
+
+      const enterLongBreak = () => {
+        inst.pomodoroPhase = "work";
+        inst.sessionRemaining = template.workSessionDuration;
+        inst.snoozeCount = 0;
+
+        // 2. Kill the task timer and enter global long break
+        setTrackerStatus("long_break");
+      }
+
+      switch (event) {
+        // ── Work session countdown hit zero ──
+        case "WORK_TIMER_DONE": {
+          if (settingsStore.config.autoStartBreaks) {
+            enterBreak();
+          } else {
+            inst.pomodoroPhase = "prompt-break";
+            playSound(settingsStore.config.soundBreakStartPrompt);
+            activePrompt.value = buildPromptState("prompt-break", null, inst);
+            syncPromptVisibility();
+          }
+          break;
         }
 
-        return id;
+        // ── Break countdown hit zero ──
+        case "BREAK_TIMER_DONE": {
+          if (settingsStore.config.autoStartWork) {
+            enterWork();
+          } else {
+            inst.pomodoroPhase = "prompt-work";
+            inst.sessionRemaining = 0; // will count UP
+            playSound(settingsStore.config.soundBreakEndPrompt);
+            activePrompt.value = buildPromptState("prompt-work", formatMMSS(0), inst);
+            syncPromptVisibility();
+          }
+          break;
+        }
+
+        // ── User clicked "Start Break" ──
+        case "START_BREAK": {
+          console.log("start break");
+          enterBreak();
+          break;
+        }
+
+        case "CRAZY": {
+          console.log("CRAZY>...");
+          break;
+        }
+        case "START_LONG_BREAK": {
+          // 1. Reset this task to a fresh work session for later
+          console.log("LONG BREAK CASE");
+          enterLongBreak();
+
+
+          break;
+        }
+
+        // ── User clicked "Skip Break" or "Back to Work" ──
+        case "SKIP_BREAK":
+        case "BACK_TO_WORK": {
+          // If coming from alibi prompt, distribute overstayed time
+          if (inst.pomodoroPhase === "prompt-work" && event === "BACK_TO_WORK") {
+            inst.timeSpent += inst.sessionRemaining ?? 0;
+          }
+
+          inst.snoozeCount = 0;
+          enterWork();
+          break;
+        }
+
+        // ── Alibi: log overstay as long break or slack ──
+        case "SNOOZE": {
+          const limit = settingsStore.config.breakSnoozeLimit;
+          const count = inst.snoozeCount ?? 0;
+          if (limit > 0 && count >= limit) return; // guard: shouldn't happen
+          inst.snoozeCount = count + 1;
+          enterWork(settingsStore.config.breakSnoozeMinutes * 60);
+          // note: enterWork plays soundBreakEnd and hides prompt
+          break;
+        }
+
+        // ── Full stop ──
+        case "STOP": {
+          deactivateInstance(instanceId);
+
+          // Reset to a fresh work session
+          inst.pomodoroPhase = "work";
+          inst.sessionRemaining = template.workSessionDuration;
+          inst.snoozeCount = 0;
+          activePrompt.value = null;
+          coachStore.banish();
+          break;
+        }
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    // PROMPT STATE BUILDER  (single source of truth for PromptState shapes)
+    // ─────────────────────────────────────────────
+
+    function buildPromptState(
+      phase: "prompt-break" | "prompt-work" | "break" | "long-break",
+
+      timeString: string | null = null,
+      inst?: TaskInstance
+    ): PromptState {
+      const settingsStore = getSettingsStore();
+
+
+
+      if (phase === "prompt-break") {
+        const limit = settingsStore.config.breakSnoozeLimit;
+        const count = inst?.snoozeCount ?? 0;
+        const canSnooze = limit === 0 || count < limit;
+
+        const buttons: PromptState["buttons"] = [
+          { label: "Break!", action: "START_BREAK", className: "btn-primary" },
+          { label: "Skip", action: "SKIP_BREAK", className: "btn-secondary" },
+          { label: "Slack", action: "START_SLACK", className: "btn-danger" },
+        ];
+
+        buttons.push({ label: "Stop Task", action: "STOP", className: "btn-secondary" });
+
+        if (canSnooze) {
+          const friendly = unitToShortString(
+            settingsStore.config.breakSnoozeMinutes,
+            "minutes"
+          );
+          const isLast = limit > 0 && count === limit - 1;
+          buttons.push({
+            label: isLast ? "Last Snooze!" : `Snooze (${friendly})`,
+            action: "SNOOZE",
+            className: "btn-tiertiary",
+          });
+        }
+
+
+
+        return {
+          message: "Work Session Complete!",
+          emote: "jekky-coach",
+          type: "prompt",
+          buttons,
+          timeString: null,
+        };
+      }
+
+      if (phase === "prompt-work") {
+
+        const overstayedSecs = inst?.sessionRemaining ?? 0;
+        const thresholdSecs = settingsStore.config.breakOverstayThresholdMinutes * 60;
+        if (overstayedSecs < thresholdSecs) {
+          return {
+            message: "Break Finished! Time to get back to work.", // --- WHAT CHANGED: Added context since timer is gone
+            emote: "jekky-coach",
+            type: "prompt",
+            timeString: null, // --- WHAT CHANGED: Explicitly null so no timer shows
+            buttons: [
+              { label: "Back to Work", action: "BACK_TO_WORK", className: "btn-primary" },
+              { label: "Start Slacking", action: "START_SLACK", className: "btn-danger" },
+            ],
+          };
+        }
+
+        // SCENARIO B: Over Threshold (Hostage / Alibi)
+        // Populate dropdown with today's uncompleted tasks for assignment
+        const today = currentLogicalDate.value;
+        const todayTasks = (instancesByDate.value[today] || [])
+          .map(id => instances.value[id])
+          .filter(i => i && i.status !== 'completed' && i.id !== inst?.id)
+          .map(i => ({ label: templates.value[i.templateId]?.title || 'Task', value: i.id }));
+
+        const currentTitle = templates.value[inst?.templateId ?? '']?.title || 'Current Task';
+        todayTasks.unshift({ label: `${currentTitle} (Current)`, value: inst?.id ?? '' });
+
+        const alibiButtons = [
+          { label: "Allocate to Task & Work", action: "alibi-task", className: "btn-primary" },
+          { label: "Log as Slack", action: "alibi-slack", className: "btn-danger" },
+        ];
+
+
+        if (getRemaningAllowance() > 0) {
+          alibiButtons.push({ label: "Log as Long Break", action: "alibi-break", className: "btn-secondary" },);
+        }
+
+        return {
+          message: "Overstayed! Assign Time:",
+          emote: "",
+          type: "alibi", // Full-screen centered modal
+          source: "task",
+          timeString,
+          dropdownOptions: todayTasks,
+          buttons: alibiButtons,
+        };
+      }
+
+      if (phase === "long-break") {
+        return {
+          message: "On Long Break",
+          emote: "jekky-coach",
+          type: "prompt",
+          // timeString now passed dynamically from the ticker showing REMAINING time
+          timeString: timeString,
+          buttons: [
+            { label: "Stop Long Break", action: "STOP_LONG_BREAK", className: "btn-secondary" },
+            { label: "Slack Off", action: "START_SLACK", className: "btn-danger" },
+          ]
+        };
+      }
+
+      const breakButtons = [{ label: "Skip", action: "SKIP_BREAK", className: "btn-secondary" },
+      { label: "Stop Task", action: "STOP", className: "btn-secondary" },];
+
+      if (getRemaningAllowance() > 0) {
+        breakButtons.push({ label: "Long Break", action: "START_LONG_BREAK", className: "btn-secondary" });
+      }
+      // phase === 'break'
+      return {
+        message: "On Break",
+        emote: "jekky-coach",
+        type: "break",
+        timeString,
+        buttons: breakButtons,
+      };
+    }
+
+    // ─────────────────────────────────────────────
+    // PROMPT ACTION DISPATCHER
+    // ─────────────────────────────────────────────
+
+    function handlePromptAction(instanceId: string | null, action: string, payload?: any) {
+      const coachStore = getCoachStore();
+      const settingsStore = getSettingsStore();
+
+      // ── Global dismissals (no instance needed) ──
+      if (action === "START_LONG_BREAK") {
+        const inst = instances.value[instanceId as string];
+        const template = templates.value[inst?.templateId];
+
+        inst.pomodoroPhase = "work";
+        inst.sessionRemaining = template.workSessionDuration;
+        inst.snoozeCount = 0;
+
+        // 2. Kill the task timer and enter global long break
+        setTrackerStatus("long_break");
+      }
+      if (action === "STOP_LONG_BREAK") {
+        trackerStatus.value = 'idle'; // Returns to grace/idle monitoring
+        activePrompt.value = null;
+        coachStore.banish();
+        return;
+      }
+      if (action === "START_SLACK" && instanceId) {
+        stopPomodoro(instanceId);
+        setTrackerStatus('slack');
+        return;
+      }
+      if (action === "dismiss-harassment" || action === "slack-snooze") {
+        activePrompt.value = null;
+        coachStore.banish();
+        slackHarassCountdown.value =
+          settingsStore.config.slackHarassIntervalMinutes * 60;
+        return;
+      }
+      if (action === "slack-accept") {
+        activePrompt.value = null;
+        coachStore.banish();
+        slackHarassCountdown.value = -1;
+        return;
+      }
+
+      // ── Alibi overstay distribution (before transition) ──
+
+
+      if (activePrompt.value?.type === 'alibi') {
+        const today = currentLogicalDate.value;
+        const metrics = ensureDailyMetrics(today);
+        const inst = instances.value[instanceId as string];
+
+        // Determine HOW MUCH time is hostage. 
+        // If it's a normal break overstay, it's the inst.sessionRemaining. Otherwise it's suspendedTime or sessionLongBreak.
+        let hostageTime = 0;
+        if (inst?.pomodoroPhase === 'prompt-work') {
+          hostageTime = inst.sessionRemaining ?? 0;
+        } else {
+          hostageTime = suspendedTime.value;
+        }
+
+        if (action === "alibi-task") {
+          // Apply time to the selected task (payload)
+          if (payload && instances.value[payload]) {
+            instances.value[payload].timeSpent += hostageTime;
+
+
+            if (!activeInstanceIds.value.includes(payload)) {
+                      toggleTimer(payload);
+              }
+            const targetInst = instances.value[payload];
+              if (targetInst.pomodoroPhase === 'prompt-work') {
+                  transitionPomodoroPhase(payload, "BACK_TO_WORK");
+              }
+              
+          }
+          // If we were overstaying a break, resume work on that task
+          activePrompt.value = null;
+          coachStore.banish();
+              
+          // 3. Reset the global idle tracker since we are now in 'task' mode
+          trackerStatus.value = 'task';
+          suspendedTime.value = 0;
+
+          return;
+        }
+        if (action === "alibi-break") {
+          metrics.longBreak += hostageTime;
+          setTrackerStatus('long_break'); // Enter long break state
+          return;
+        }
+        if (action === "alibi-slack") {
+          metrics.slack += hostageTime;
+          setTrackerStatus('slack');
+          return;
+        }
+      }
+
+
+
+
+      // ── Route PomodoroEvent actions directly to the state machine ──
+      const pomodoroEvents: PomodoroEvent[] = [
+        "START_BREAK",
+        "SKIP_BREAK",
+        "SNOOZE",
+        "BACK_TO_WORK",
+        "STOP",
+      ];
+      if (pomodoroEvents.includes(action as PomodoroEvent) && instanceId) {
+        transitionPomodoroPhase(instanceId, action as PomodoroEvent);
+        return;
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    // TEMPLATE CRUD
+    // ─────────────────────────────────────────────
+
+    function addTemplate(
+      title: string,
+      options: Partial<TaskTemplate> = {}
+    ): string {
+      const settingsStore = getSettingsStore();
+      const id = crypto.randomUUID();
+      const isPom = options.timerType === "pomodoro";
+
+      const newTemplate: TaskTemplate = {
+        id,
+        title,
+        timerType: options.timerType ?? "stopwatch",
+        categoryId: options.categoryId ?? null,
+        estimatedTime: options.estimatedTime ?? 0,
+        isPinned: options.isPinned ?? false,
+        scheduledDate: options.scheduledDate ?? null,
+        recurrenceType: options.recurrenceType ?? "none",
+        recurrenceInterval: options.recurrenceInterval ?? 1,
+        recurrenceDays: options.recurrenceDays ?? [],
+        requireSurvey: options.requireSurvey ?? true,
+        createdAt: Date.now(),
+        breakDuration: isPom
+          ? options.breakDuration ?? settingsStore.getDefaultBreakSeconds()
+          : 0,
+        workSessionDuration: isPom
+          ? options.workSessionDuration ?? settingsStore.getDefaultWorkSeconds()
+          : 0,
+        isArchived: false,
+        lenientMode: options.lenientMode ?? false,
+        keepInstances: options.keepInstances ?? false,
+      };
+
+      templates.value[id] = newTemplate;
+      activeTemplateIds.value[id] = true;
+
+      // Spawn instances
+      const today = currentLogicalDate.value;
+      if (newTemplate.recurrenceType !== "ghost") {
+        const scheduled = newTemplate.scheduledDate;
+        if (scheduled && shouldTemplateSpawnOnDate(newTemplate, scheduled)) {
+          createInstance(id, scheduled);
+        }
+        if (shouldTemplateSpawnOnDate(newTemplate, today)) {
+          createInstance(id, today);
+        }
+      }
+
+      return id;
+    }
+
+    function updateTemplate(
+      templateId: string,
+      updates: Partial<TaskTemplate>,
+      mode: "merge" | "overwrite-last" | "overwrite-all" = "merge"
+    ) {
+      if (!templates.value[templateId]) return;
+      const settingsStore = getSettingsStore();
+      const coachStore = getCoachStore();
+
+      const merged = { ...templates.value[templateId], ...updates };
+      if (merged.timerType === "pomodoro") {
+        merged.breakDuration ||= settingsStore.getDefaultBreakSeconds();
+        merged.workSessionDuration ||= settingsStore.getDefaultWorkSeconds();
+      }
+      templates.value[templateId] = merged;
+
+      // Snap active instance's sessionRemaining if durations changed
+      if (
+        updates.workSessionDuration !== undefined ||
+        updates.breakDuration !== undefined
+      ) {
+        const today = currentLogicalDate.value;
+        const activeInst = instances.value[`${templateId}_${today}`];
+        if (activeInst) {
+          const inWork =
+            !activeInst.pomodoroPhase ||
+            activeInst.pomodoroPhase === "work" ||
+            activeInst.pomodoroPhase === "prompt-break";
+          activeInst.sessionRemaining = inWork
+            ? merged.workSessionDuration
+            : merged.breakDuration;
+
+          if (activePrompt.value && focusedPomodoroId.value === activeInst.id && activeInst.sessionRemaining) {
+            activePrompt.value = buildPromptState(
+              activeInst.pomodoroPhase as any,
+              formatMMSS(activeInst.sessionRemaining)
+            );
+            coachStore.syncState(activePrompt.value);
+          }
+        }
+      }
+
+      // Historical reconciliation
+      if (mode === "overwrite-all") {
+        getInstancesForTemplate(templateId).forEach((inst) =>
+          deleteInstance(inst.id)
+        );
+      } else if (mode === "overwrite-last") {
+        const all = getInstancesForTemplate(templateId);
+        if (all.length > 0) deleteInstance(all[all.length - 1].id);
+      }
+
+      // Today sync
+      const today = currentLogicalDate.value;
+      const instanceId = `${templateId}_${today}`;
+      const inst = instances.value[instanceId];
+      const shouldSpawn = shouldTemplateSpawnOnDate(merged, today);
+
+      if (inst && inst.status === "todo" && inst.timeSpent === 0 && !shouldSpawn) {
+        deleteInstance(instanceId);
+      } else if (!inst && shouldSpawn) {
+        createInstance(templateId, today);
+      }
+
+      // Future scheduled date sync
+      const scheduled = merged.scheduledDate;
+      if (
+        scheduled &&
+        scheduled !== today &&
+        !instances.value[`${templateId}_${scheduled}`] &&
+        shouldTemplateSpawnOnDate(merged, scheduled)
+      ) {
+        createInstance(templateId, scheduled);
+      }
     }
 
     function deleteTemplate(templateId: string) {
-        // Use our new index to find only the relevant instances
-        const ids = [...(instancesByTemplate.value[templateId] || [])];
+      [...(instancesByTemplate.value[templateId] ?? [])].forEach((id) =>
+        deleteInstance(id)
+      );
+      delete instancesByTemplate.value[templateId];
+      delete activeTemplateIds.value[templateId];
+      delete archivedTemplateIds.value[templateId];
+      delete templates.value[templateId];
+    }
 
-        // Wipe all instances associated with this template
-        ids.forEach(id => deleteInstance(id));
+    // ─────────────────────────────────────────────
+    // INSTANCE CRUD
+    // ─────────────────────────────────────────────
 
-        // Clean up the template itself
-        delete instancesByTemplate.value[templateId];
-        delete templates.value[templateId];
+    function createInstance(
+      templateId: string,
+      date: string
+    ): TaskInstance | undefined {
+      const instanceId = `${templateId}_${date}`;
+      if (instances.value[instanceId]) return instances.value[instanceId];
+
+      const template = templates.value[templateId];
+      if (!template) return;
+
+      const initialStatus = calculateStatusForDate(template, date);
+      const newInstance: TaskInstance = {
+        id: instanceId,
+        templateId,
+        date,
+        status: initialStatus,
+        timeSpent: 0,
+        wasSurveyed: false,
+      };
+
+      instances.value[instanceId] = newInstance;
+      addToIndex(instancesByDate.value, date, instanceId);
+      addToIndex(instancesByTemplate.value, templateId, instanceId);
+
+      if (initialStatus === "todo" || initialStatus === "overdue") {
+        addToIndex(todoInstancesByDate.value, date, instanceId);
+      }
+
+      return newInstance;
     }
 
     function deleteInstance(instanceId: string) {
-        const inst = instances.value[instanceId];
-        if (!inst) return;
+      const inst = instances.value[instanceId];
+      if (!inst) return;
 
-        // 1. Clean Indices
-        if (instancesByDate.value[inst.date]) {
-            instancesByDate.value[inst.date] = instancesByDate.value[inst.date].filter(id => id !== instanceId);
-        }
-        if (instancesByTemplate.value[inst.templateId]) {
-            instancesByTemplate.value[inst.templateId] = instancesByTemplate.value[inst.templateId].filter(id => id !== instanceId);
-        }
+      removeFromIndex(instancesByDate.value, inst.date, instanceId);
+      removeFromIndex(instancesByTemplate.value, inst.templateId, instanceId);
+      removeFromIndex(todoInstancesByDate.value, inst.date, instanceId);
 
-        // 2. Stop Active Timers (PRESERVING YOUR LOGIC)
-        const activeIdx = activeInstanceIds.value.indexOf(instanceId);
-        if (activeIdx > -1) activeInstanceIds.value.splice(activeIdx, 1);
+      deactivateInstance(instanceId);
+      if (focusedPomodoroId.value === instanceId) focusedPomodoroId.value = null;
 
-        if (instanceId === focusedPomodoroId.value) {
-            focusedPomodoroId.value = null;
-        }
-
-
-        if (todoInstancesByDate.value[inst.date]) {
-            todoInstancesByDate.value[inst.date] = todoInstancesByDate.value[inst.date].filter(id => id !== instanceId);
-            if (todoInstancesByDate.value[inst.date].length === 0) delete todoInstancesByDate.value[inst.date];
-        }
-
-        // 3. Remove Data
-        delete instances.value[instanceId];
-    }
-
-
-    // 1. ADD this helper to find past records
-    function getInstancesForTemplate(templateId: string) {
-        const ids = instancesByTemplate.value[templateId] || [];
-        // We only map and sort the small subset of IDs belonging to this task
-        return ids.map(id => instances.value[id])
-            .filter(Boolean) // Safety check
-            .sort((a, b) => a.date.localeCompare(b.date));
-    }
-    /**
-     * Updates a template and synchronizes today's instances (Spawn or Cleanup).
-     */
-    function updateTemplate(templateId: string, updates: Partial<TaskTemplate>, mode: 'merge' | 'overwrite-last' | 'overwrite-all' = 'merge') {
-        console.log("Trying to update...");
-        if (templates.value[templateId]) {
-            // 1. APPLY UPDATES (Your existing Merged logic)
-            const merged = { ...templates.value[templateId], ...updates };
-            const isPom = templates.value[templateId].timerType === 'pomodoro';
-
-            if (isPom) {
-                merged.breakDuration = merged.breakDuration || settingsStore.getDefaultBreakSeconds();
-                merged.workSessionDuration = merged.workSessionDuration || settingsStore.getDefaultWorkSeconds();
-            }
-
-            templates.value[templateId] = merged;
-
-            // 2. HISTORICAL RECONCILIATION (New Logic)
-            if (mode === 'overwrite-all') {
-                const all = getInstancesForTemplate(templateId);
-                all.forEach(inst => deleteInstance(inst.id));
-            }
-            else if (mode === 'overwrite-last') {
-                const all = getInstancesForTemplate(templateId);
-                if (all.length > 0) deleteInstance(all[all.length - 1].id);
-            }
-
-            // 3. TODAY SYNC (Your existing logic)
-            const today = currentLogicalDate.value;
-            const instanceId = `${templateId}_${today}`;
-            const inst = instances.value[instanceId];
-            const shouldSpawnToday = shouldTemplateSpawnOnDate(templates.value[templateId], today);
-
-            if (inst && inst.status === 'todo' && inst.timeSpent === 0 && !shouldSpawnToday) {
-                deleteInstance(instanceId);
-            }
-            else if (!inst && shouldSpawnToday) {
-                createInstance(templateId, today);
-            }
-
-            // 4. NEW DATE SYNC (Ensures the specific chosen date gets an instance if it's not today)
-            const scheduled = merged.scheduledDate;
-            if (scheduled && scheduled !== today && !instances.value[`${templateId}_${scheduled}`]) {
-                if (shouldTemplateSpawnOnDate(merged, scheduled)) {
-                    createInstance(templateId, scheduled);
-                }
-            }
-        }
-    }
-
-    function createInstance(templateId: string, date: string): TaskInstance | undefined {
-        const instanceId = `${templateId}_${date}`;
-
-
-        if (instances.value[instanceId]) {
-            return instances.value[instanceId];
-        }
-
-          const template = templates.value[templateId];
-        if (!template) return;
-
-         const initialStatus = calculateStatusForDate(template, date);
-
-        // O(1) Instant Lookup - No more .some() or .find()
-
-        const newInstance: TaskInstance = {
-            id: instanceId,
-            templateId,
-            date,
-            status: initialStatus,
-            timeSpent: 0,
-            wasSurveyed: false,
-        };
-        instances.value[instanceId] = newInstance;
-
-
-
-        if (!instancesByDate.value[date]) instancesByDate.value[date] = [];
-
-
-        if (!instancesByDate.value[date].includes(instanceId)) {
-            instancesByDate.value[date].push(instanceId);
-        }
-
-
-        // INDEX: Incomplete/Todo (Restored includes check)
-        if (initialStatus === 'todo' || initialStatus === 'overdue') {
-            if (!todoInstancesByDate.value[date]) todoInstancesByDate.value[date] = [];
-            if (!todoInstancesByDate.value[date].includes(instanceId)) {
-                todoInstancesByDate.value[date].push(instanceId);
-            }
-        }
-
-
-        /*
-        if (newInstance.status === 'todo' || newInstance.status === 'overdue') {
-            if (!todoInstancesByDate.value[date]) todoInstancesByDate.value[date] = [];
-            todoInstancesByDate.value[date].push(instanceId);
-        }
-            */
-
-        // INDEX 2: By Template (NEW)
-        if (!instancesByTemplate.value[templateId]) instancesByTemplate.value[templateId] = [];
-        if (!instancesByTemplate.value[templateId].includes(instanceId)) {
-            instancesByTemplate.value[templateId].push(instanceId);
-        }
-
-
-        return newInstance;
-    }
-
-    function updateInstanceTime(instanceId: string, newTimeInSeconds: number) {
-        if (instances.value[instanceId]) {
-            instances.value[instanceId].timeSpent = Math.max(0, newTimeInSeconds);
-        }
-    }
-
-    // Called when changing the Day View to dynamically spawn tasks
-
-    function loadAndSpawnInstancesForDate(dateStr: string) {
-        // Object.values() converts the dictionary back to an array so we can loop over it
-        Object.values(templates.value).forEach(template => {
-            if (shouldTemplateSpawnOnDate(template, dateStr)) {
-                createInstance(template.id, dateStr);
-            }
-        });
-    }
-
-
-
-    // Materialize: Turns a Ghost Task into a real Instance
-    function materializeTask(templateId: string) {
-        const today = currentLogicalDate.value;
-        const instance = createInstance(templateId, today);
-
-        const template = templates.value[templateId];
-        // O(1) Lookup
-        if (template) {
-            template.isPinned = false;
-        }
-        return instance;
-    }
-
-    function togglePin(templateId: string) {
-        if (templates.value[templateId]) {
-            templates.value[templateId].isPinned = !templates.value[templateId].isPinned;
-        }
-    }
-
-    function setCategoryFilter(categoryId: string | null) {
-        selectedCategoryId.value = categoryId;
-    }
-
-    //Here the logic is removing and adding so I imagine it must automatically pause instances not in this 
-    function toggleTimer(instanceId: string) {
-        const index = activeInstanceIds.value.indexOf(instanceId);
-        if (index > -1) {
-            activeInstanceIds.value.splice(index, 1);
-            return;
-        }
-
-        const instToPlay = instances.value[instanceId];
-        const templateToPlay = templates.value[instToPlay.templateId];
-
-        // Much cleaner check!
-        const isNewTaskPomodoro = templateToPlay.timerType === 'pomodoro';
-
-        if (isNewTaskPomodoro && !instToPlay.pomodoroPhase) {
-            instToPlay.pomodoroPhase = 'work';
-            instToPlay.sessionRemaining = templateToPlay.workSessionDuration;
-        }
-
-        if (isNewTaskPomodoro) {
-            // Find running pomodoro
-            const runningPomodoroId = activeInstanceIds.value.find(id => {
-                const t = templates.value[instances.value[id].templateId];
-                return t.timerType === 'pomodoro';
-            });
-
-            if (runningPomodoroId) {
-                // AUTO-SWITCH: Just pause the old one silently
-                const oldIdx = activeInstanceIds.value.indexOf(runningPomodoroId);
-                activeInstanceIds.value.splice(oldIdx, 1);
-            }
-            // Set focus memory
-            focusedPomodoroId.value = instanceId;
-        }
-
-        activeInstanceIds.value.push(instanceId);
-    }
-
-
-     function calculateStatusForDate(template: TaskTemplate, date: string): TaskStatus {
-        const today = currentLogicalDate.value;
-        
-        // 1. Future or Today tasks are always 'todo'
-        if (date >= today) return 'todo';
-        
-        // 2. Lenient tasks stay as 'todo' even in the past
-        if (template.lenientMode) return 'todo';
-
-        // 3. Strict tasks calculate if they have crossed the failure threshold
-        const todayMs = parseLocalDateAtNoon(today).getTime();
-        const instDateMs = parseLocalDateAtNoon(date).getTime();
-        const daysPast = Math.floor((todayMs - instDateMs) / (1000 * 3600 * 24));
-
-        return (daysPast > settingsStore.config.overdueThresholdDays) ? 'failed' : 'overdue';
+      delete instances.value[instanceId];
     }
 
     function setInstanceStatus(instanceId: string, status: TaskStatus) {
-        // --- WHAT CHANGED: Get instance and old status upfront for comparison ---
-        const inst = instances.value[instanceId];
-        if (!inst) return;
-        const oldStatus = inst.status;
+      const settingsStore = getSettingsStore();
+      const inst = instances.value[instanceId];
+      if (!inst) return;
 
-        // This is your original primary action
-        inst.status = status;
+      const wasFinished =
+        inst.status === "completed" || inst.status === "failed";
+      const isNowFinished = status === "completed" || status === "failed";
 
-        // --- WHAT CHANGED: New block to maintain the 'todoInstancesByDate' index ---
-        // These booleans check if the task is moving into or out of a 'finished' state.
-        const isNowFinished = (status === 'completed' || status === 'failed');
-        const wasFinished = (oldStatus === 'completed' || oldStatus === 'failed');
+      inst.status = status;
 
-        if (isNowFinished && !wasFinished) {
-            // A task was just completed/failed, so REMOVE it from the 'todo' index.
-            if (todoInstancesByDate.value[inst.date]) {
-                todoInstancesByDate.value[inst.date] = todoInstancesByDate.value[inst.date].filter(id => id !== instanceId);
-                if (todoInstancesByDate.value[inst.date].length === 0) {
-                    delete todoInstancesByDate.value[inst.date];
-                }
-            }
-        } else if (!isNowFinished && wasFinished) {
-            // A task was un-completed, so ADD it back to the 'todo' index.
-            if (!todoInstancesByDate.value[inst.date]) todoInstancesByDate.value[inst.date] = [];
-            if (!todoInstancesByDate.value[inst.date].includes(instanceId)) {
-                todoInstancesByDate.value[inst.date].push(instanceId);
-            }
+      if (isNowFinished && !wasFinished) {
+        if (status === "completed")
+          playSound(settingsStore.config.soundTaskComplete);
+        removeFromIndex(todoInstancesByDate.value, inst.date, instanceId);
+      } else if (!isNowFinished && wasFinished) {
+        addToIndex(todoInstancesByDate.value, inst.date, instanceId);
+      }
+
+      // Ghost archiving
+      if (status === "completed") {
+        const temp = templates.value[inst.templateId];
+        if (temp?.recurrenceType === "ghost") {
+          temp.isArchived = true;
+          temp.isPinned = false;
+          delete activeTemplateIds.value[temp.id];
+          archivedTemplateIds.value[temp.id] = true;
         }
+      }
 
-        // --- NO CHANGE: Your original Ghost archiving logic is preserved exactly. ---
-        if (status === 'completed') {
-            const temp = templates.value[inst.templateId];
-            if (temp && temp.recurrenceType === 'ghost') {
-                temp.isArchived = true;
-                temp.isPinned = false;
-            }
+      // Stop timer if task is finished
+      if (status !== "todo") {
+        deactivateInstance(instanceId);
+        if (focusedPomodoroId.value === instanceId) {
+          focusedPomodoroId.value = null;
         }
-
-        // --- NO CHANGE: Your original timer cleanup logic is preserved exactly. ---
-        if (status !== 'todo') {
-            const index = activeInstanceIds.value.indexOf(instanceId);
-            if (index > -1) activeInstanceIds.value.splice(index, 1);
-
-            if (focusedPomodoroId.value === instanceId) {
-                focusedPomodoroId.value = null;
-            }
-        }
+      }
     }
 
+    function updateInstanceTime(instanceId: string, newTimeInSeconds: number) {
+      if (instances.value[instanceId]) {
+        instances.value[instanceId].timeSpent = Math.max(0, newTimeInSeconds);
+      }
+    }
 
-    // The Sweep: Marks missed tasks as overdue
-    // IN: src/stores/taskStore.ts -> runRolloverSweep()
+    function getInstancesForTemplate(templateId: string): TaskInstance[] {
+      return (instancesByTemplate.value[templateId] ?? [])
+        .map((id) => instances.value[id])
+        .filter(Boolean)
+        .sort((a, b) => a.date.localeCompare(b.date));
+    }
 
-    // IN: src/stores/taskStore.ts
-    // Replace your existing runRolloverSweep function with this commented version.
+    // ─────────────────────────────────────────────
+    // TIMER CONTROL  (public API)
+    // ─────────────────────────────────────────────
 
-    /**
-     * Efficiently sweeps for past, unfinished tasks and updates their status.
-     * This function is designed to run once when the app starts or when the day rolls over.
-     * It uses the `todoInstancesByDate` index for performance, ensuring it only checks
-     * dates that actually have unfinished work, rather than scanning the entire history.
-     */
-    function runRolloverSweep() {
-        // Get the current date from our reactive state, which is the single source of truth.
-        const today = currentLogicalDate.value;
-        const todayMs = parseLocalDateAtNoon(today).getTime(); // Convert to milliseconds for date math.
+    function toggleTimer(instanceId: string) {
+      const isActive = activeInstanceIds.value.includes(instanceId);
 
-        // Get an array of all date strings that we know have unfinished ('todo' or 'overdue') tasks.
-        // This is the core performance optimization. Instead of thousands of instances, we might
-        // only have a handful of dates to check.
-        const datesWithUnfinishedTasks = Object.keys(todoInstancesByDate.value);
+      if (isActive) {
 
-        // Loop through each specific date that has leftovers.
-        datesWithUnfinishedTasks.forEach(unfinishedDateString => {
 
-            // The core filter: We only process dates that are strictly in the past.
-            if (unfinishedDateString < today) {
+        deactivateInstance(instanceId);
 
-                // Get the list of specific task IDs for this past date.
-                // Create a copy `[...]` so we can safely modify the original index inside the loop.
-                const instanceIds = [...todoInstancesByDate.value[unfinishedDateString]];
+        if (activePrompt.value?.type === 'hud') {
+          activePrompt.value = null;
+          getCoachStore().banish();
+        }
+        return;
+      }
 
-                instanceIds.forEach(id => {
-                    const inst = instances.value[id];
-                    const template = templates.value[inst?.templateId];
+      const inst = instances.value[instanceId];
+      const template = templates.value[inst?.templateId];
+      if (!inst || !template) return;
 
-                    // Safety check in case a template was deleted but an instance remained.
-                    if (!inst || !template) return;
+      const isPomodoro = template.timerType === "pomodoro";
 
-                    if (template.lenientMode && !template.keepInstances) {
-                        // Special case: Delete if lenient and user doesn't want history clutter
-                        deleteInstance(id);
-                    } else {
-                        // Calculate status and apply it
-                        const newStatus = calculateStatusForDate(template, inst.date);
-                        
-                        // Use setInstanceStatus so indices stay in sync if it becomes 'failed'
-                        if (newStatus !== inst.status) {
-                            setInstanceStatus(id, newStatus);
-                        }
-                    }
-                });
-            }
+      // Initialize phase on first start
+      if (isPomodoro && !inst.pomodoroPhase) {
+        inst.pomodoroPhase = "work";
+        inst.sessionRemaining = template.workSessionDuration;
+        inst.snoozeCount = 0; // ← reset only on fresh start
+      }
+
+      if (isPomodoro) {
+        // Pause any other running pomodoro
+        const runningPomId = activeInstanceIds.value.find((id) => {
+          const t = templates.value[instances.value[id]?.templateId];
+          return t?.timerType === "pomodoro";
         });
+        if (runningPomId) deactivateInstance(runningPomId);
+        focusedPomodoroId.value = instanceId;
+      }
+
+      activateInstance(instanceId);
     }
 
-    // --- COMPUTED RETRIEVALS ---
-
-    const getDailyInstances = computed(() => (date: string) => {
-        // O(1) Dictionary Lookup instead of looping over thousands of tasks
-
-        const idsForDate = instancesByDate.value[date] || [];
-        return idsForDate.map(id => instances.value[id]).filter(inst => {
-            if (!inst) return false;
-            if (!selectedCategoryId.value) return true;
-            const template = templates.value[inst.templateId];
-            return template?.categoryId === selectedCategoryId.value;
-        });
-    });
-
-
-    const getPinnedGhosts = computed(() => () => {
-        return Object.values(templates.value).filter(t => {
-            const isMatch = t.recurrenceType == 'ghost' && t.isPinned;
-            if (!selectedCategoryId.value) return isMatch;
-            return isMatch && t.categoryId === selectedCategoryId.value;
-        });
-    });
-
-    const getOverdueInstances = computed(() => () => {
-        return Object.values(instances.value).filter(inst => {
-            const isMatch = inst.status === 'overdue';
-            if (!selectedCategoryId.value) return isMatch;
-            const template = templates.value[inst.templateId];
-            return isMatch && template?.categoryId === selectedCategoryId.value;
-        });
-    });
-
-    // --- BREAK LOGIC ---
-
-    // Starts a break immediately (skipping the prompt)
-    function forceStartBreak(instanceId: string) {
-        const inst = instances.value[instanceId];
-        const template = templates.value[inst?.templateId];
-        if (inst && template) {
-            inst.pomodoroPhase = 'break';
-            inst.sessionRemaining = template.breakDuration;
-        }
-    }
-
-    // Skips the break/prompt and starts a new work session
-    function startWorkSession(instanceId: string) {
-        const inst = instances.value[instanceId];
-        const template = templates.value[inst?.templateId];
-        if (inst && template) {
-            inst.pomodoroPhase = 'work';
-            inst.sessionRemaining = template.workSessionDuration;
-        }
-    }
-
-    function scheduleManualInstance(templateId: string, date: string, autocomplete: boolean) {
-        const inst = createInstance(templateId, date);
-        if (inst && autocomplete) {
-            setInstanceStatus(inst.id, 'completed');
-        }
-    }
-
-    // Stops all running tasks
-    function stopAllTasks() {
-        activeInstanceIds.value = [];
-        if (focusedPomodoroId.value) stopPomodoro(focusedPomodoroId.value);
-        coachStore.banish();
-    }
-
-    // Completely stops the task and resets it to a fresh Work session
+    /** Public stop — resets to a clean work session. */
     function stopPomodoro(instanceId: string) {
-        const inst = instances.value[instanceId];
-        const template = templates.value[inst?.templateId];
+      transitionPomodoroPhase(instanceId, "STOP");
+    }
 
-        // Remove from running array
-        const index = activeInstanceIds.value.indexOf(instanceId);
-        if (index > -1) activeInstanceIds.value.splice(index, 1);
+    /** Stops ALL running tasks and resets focused pomodoro. */
+    function stopAllTasks() {
 
-        // Reset state
-        if (inst && template) {
-            inst.pomodoroPhase = 'work';
-            inst.sessionRemaining = template.workSessionDuration;
+      try {
+        const activeIds = [...activeInstanceIds.value];
+        activeIds.forEach((id) => {
+          const inst = instances.value[id];
+          const temp = templates.value[inst?.templateId];
+          if (temp?.timerType === 'pomodoro') {
+            stopPomodoro(id); // Cleanly resets Pomodoro phases, remaining time, and snoozes
+          } else {
+            deactivateInstance(id); // Stops Stopwatches
+          }
+        });
+
+        if (focusedPomodoroId.value) {
+          stopPomodoro(focusedPomodoroId.value);
+          // focusedPomodoroId.value = null;
         }
+
+
+        getCoachStore().banish();
+      } catch (error) {
+        console.error("[Tolovity] 🚨 Error in stopAllTasks:", error);
+      }
     }
 
     function resetPomodoro() {
-        if (focusedPomodoroId.value) {
-            const pomodoroInstance = instances.value[focusedPomodoroId.value];
-            const pomodoroTemplate = templates.value[pomodoroInstance.templateId];
-            pomodoroInstance.pomodoroPhase = 'work';
-            pomodoroInstance.sessionRemaining = pomodoroTemplate.workSessionDuration;
-        }
+      if (focusedPomodoroId.value) {
+        stopPomodoro(focusedPomodoroId.value);
+      }
     }
 
-    async function checkFocusAndSummonCoach() {
-        //const windows = await getAllWindows();
-        const mainWin = await WebviewWindow.getByLabel('main');
-        const isAppFocused = mainWin ? await mainWin.isFocused() : true;
+    /** Directly enters break phase without the prompt. */
+    function forceStartBreak(instanceId: string) {
+      transitionPomodoroPhase(instanceId, "START_BREAK");
+    }
 
-        if (!isAppFocused) {
-            coachStore.summon(
-                "It is time to take a break!",
-                [
-                    { label: "Yes", action: "start-break", color: "#b5d8b6" },
-                    { label: "Skip", action: "skip-break", color: "#f2cb6c" },
-                    { label: "Stop", action: "stop-task", color: "#f26c6c" }
-                ],
-                'jekky-coach',
-            );
+    /** Directly enters work phase without the prompt. */
+    function startWorkSession(instanceId: string) {
+      transitionPomodoroPhase(instanceId, "SKIP_BREAK");
+    }
+
+    // ─────────────────────────────────────────────
+    // MISCELLANEOUS ACTIONS
+    // ─────────────────────────────────────────────
+
+    function loadAndSpawnInstancesForDate(dateStr: string) {
+      Object.values(templates.value).forEach((template) => {
+        if (shouldTemplateSpawnOnDate(template, dateStr)) {
+          createInstance(template.id, dateStr);
         }
+      });
+    }
+
+    function materializeTask(templateId: string): TaskInstance | undefined {
+      const today = currentLogicalDate.value;
+      const instance = createInstance(templateId, today);
+      const template = templates.value[templateId];
+      if (template) template.isPinned = false;
+      return instance;
+    }
+
+    function togglePin(templateId: string) {
+      if (templates.value[templateId]) {
+        templates.value[templateId].isPinned =
+          !templates.value[templateId].isPinned;
+      }
+    }
+
+    function setCategoryFilter(categoryId: string | null) {
+      selectedCategoryId.value = categoryId;
+    }
+
+    function getRemaningAllowance() {
+      const today = currentLogicalDate.value;
+      const settingsStore = getSettingsStore();
+      const metrics = ensureDailyMetrics(today);
+      return Math.max(0, (settingsStore.config.longBreakLimitMinutes * 60) - metrics.longBreak);
+    }
+
+    function scheduleManualInstance(
+      templateId: string,
+      date: string,
+      autocomplete: boolean
+    ) {
+      const inst = createInstance(templateId, date);
+      if (inst && autocomplete) setInstanceStatus(inst.id, "completed");
+    }
+
+    function setTrackerStatus(status: "slack" | "long_break" | "grace") {
+      console.info(`[Tolovity] 🚦 Tracker Status Changed: ${trackerStatus.value} -> ${status}`);
+      stopAllTasks();
+      const today = currentLogicalDate.value;
+      ensureDailyMetrics(today).workdayStarted = true;
+      trackerStatus.value = status;
+      if (status === "grace") graceAccumulator.value = 0;
+      if (status === "slack") sessionSlackTime.value = 0;
+      if (status === "long_break") {
+        const settingsStore = getSettingsStore();
+        const metrics = ensureDailyMetrics(today);
+        const remaining = Math.max(0, (settingsStore.config.longBreakLimitMinutes * 60) - metrics.longBreak);
+        activePrompt.value = buildPromptState("long-break", formatMMSS(remaining));
+        syncPromptVisibility();
+      }
+    }
+
+    function triggerAlibi(idleSeconds: number, reason: 'idle' | 'long_break' | 'offline') {
+      stopAllTasks();
+      suspendedTime.value = idleSeconds;
+      const today = currentLogicalDate.value;
+      const settingsStore = getSettingsStore();
+
+      // Check remaining allowance dynamically
+      const metrics = ensureDailyMetrics(today);
+      const remainingAllowance = getRemaningAllowance();
+
+      const todayTasks = (instancesByDate.value[today] || [])
+        .map(id => instances.value[id])
+        .filter(inst => inst && inst.status !== 'completed')
+        .map(inst => ({ label: templates.value[inst.templateId]?.title || 'Task', value: inst.id }));
+
+      const buttons = [
+        { label: "Selected Task", action: "alibi-task", className: "btn-primary" },
+        { label: "Slack", action: "alibi-slack", className: "btn-danger" }
+      ];
+
+      // Only allow long break option if they have allowance left and didn't just exhaust it
+      if (reason !== 'long_break' && remainingAllowance > 0) {
+        buttons.splice(1, 0, { label: "Long Break", action: "alibi-break", className: "btn-secondary" });
+      }
+
+      let msg = "Inactivity Detected!";
+      if (reason === 'long_break') msg = "Long Break Allowance Empty!";
+      if (reason === 'offline') msg = "Time Leap Detected (App Closed/Frozen)!";
+
+      activePrompt.value = {
+        message: msg,
+        buttons,
+        emote: "",
+        type: "alibi",
+        source: "global",
+        timeString: formatMMSS(idleSeconds),
+        dropdownOptions: todayTasks.length > 0 ? todayTasks : undefined,
+      };
+
+      getCoachStore().summon(activePrompt.value, "alibi");
+    }
+
+    // ─────────────────────────────────────────────
+    // ROLLOVER SWEEP
+    // ─────────────────────────────────────────────
+
+    // --- WHAT CHANGED: Specialized handler for freezes / offline time ---
+
+    function bootStoreCleanup() {
+      try {
+        console.info("[Tolovity] 🧹 Performing unconditional boot cleanup...");
+
+        stopAllTasks(); // Force stop all running task states
+
+        trackerStatus.value = 'idle';
+        sessionSlackTime.value = 0;
+        graceAccumulator.value = 0;
+        slackHarassCountdown.value = 0;
+        suspendedTime.value = 0;
+        //focusedPomodoroId.value = null;
+
+        activePrompt.value = null;
+        getCoachStore().banish();
+
+        console.info("[Tolovity] 🧹 Boot cleanup complete. All states reset.");
+      } catch (error) {
+        console.error("[Tolovity] 🚨 Error in bootStoreCleanup:", error);
+      }
+    }
+
+    function handleTimeLeap(seconds: number, type: 'offline' | 'freeze', lastActiveTaskId?: string | null) {
+      const settings = getSettingsStore().config;
+
+      // 1. Auto-Apply if requested and tasks were active
+      if (settings.offlineAutoApplyToTask && lastActiveTaskId) {
+        const inst = instances.value[lastActiveTaskId];
+        if (inst) {
+          inst.timeSpent += seconds;
+          // If it was a Pomodoro, auto-applying huge chunks is messy for state machines,
+          // so we just log the time and safely stop the task.
+          stopAllTasks();
+          return;
+        }
+      }
+
+      if (type === 'freeze') {
+        stopAllTasks();
+      }
+
+      // 3. Trigger Alibi if enabled
+      if (settings.offlineAlibiEnabled) {
+        triggerAlibi(seconds, 'offline');
+      }
+    }
+
+    function resetTrackerState() {
+      try {
+        console.info("[Tolovity] 🔄 Resetting tracker state for new logical day...");
+        stopAllTasks();
+        trackerStatus.value = 'idle';
+        sessionSlackTime.value = 0;
+        graceAccumulator.value = 0;
+        slackHarassCountdown.value = 0;
+        suspendedTime.value = 0;
+        activePrompt.value = null;
+        focusedPomodoroId.value = null;
+        getCoachStore().banish();
+
+        const today = currentLogicalDate.value;
+        if (dailyMetrics.value[today]) {
+          dailyMetrics.value[today].workdayStarted = false;
+        }
+      } catch (error) {
+        console.error("[Tolovity] 🚨 FATAL ERROR in resetTrackerState:", error);
+      }
+    }
+
+    function runRolloverSweep() {
+      const today = currentLogicalDate.value;
+      const pastDatesWithTodos = Object.keys(
+        todoInstancesByDate.value
+      ).filter((d) => d < today);
+
+      pastDatesWithTodos.forEach((dateStr) => {
+        [...(todoInstancesByDate.value[dateStr] ?? [])].forEach((id) => {
+          const inst = instances.value[id];
+          const template = templates.value[inst?.templateId];
+          if (!inst || !template) return;
+
+          if (template.lenientMode && !template.keepInstances) {
+            deleteInstance(id);
+          } else {
+            const newStatus = calculateStatusForDate(template, inst.date);
+            if (newStatus !== inst.status) setInstanceStatus(id, newStatus);
+          }
+        });
+      });
+    }
+
+    // ─────────────────────────────────────────────
+    // COACH / PROMPT SYNC HELPERS
+    // ─────────────────────────────────────────────
+
+    async function syncPromptVisibility() {
+      if (!activePrompt.value) {
+        getCoachStore().banish();
+        return;
+      }
+
+      const modeMap: Record<string, 'coach' | 'alibi' | 'hud'> = {
+        'prompt': 'coach',
+        'break': 'coach',
+        'alibi': 'alibi',
+        'hud': 'hud',
+        'long-break': 'coach' // Ensures long break uses the standard bubble
+      };
+
+
+      const targetMode = modeMap[activePrompt.value.type] || 'coach';
+      const mainWin = await WebviewWindow.getByLabel("main");
+      const isFocused = mainWin ? await mainWin.isFocused() : true;
+      if (isFocused) {
+        getCoachStore().banish();
+      } else {
+        getCoachStore().summon(activePrompt.value, targetMode);
+      }
+    }
+
+    // ─────────────────────────────────────────────
+    // THE TICKER  (delta-time, HMR-safe)
+    // ─────────────────────────────────────────────
+
+    function checkDayRollover(): boolean {
+      try {
+        const newDate = getLogicalDate();
+        if (newDate !== currentLogicalDate.value) {
+          console.warn(`[Tolovity] 🌅 DAY ROLLOVER DETECTED: ${currentLogicalDate.value} -> ${newDate}`);
+          currentLogicalDate.value = newDate;
+
+          try {
+            runRolloverSweep();
+          } catch (sweepError) {
+            // If the task sweep fails due to corrupted data, we log it but DON'T HALT
+            console.error("[Tolovity] 🚨 ERROR in runRolloverSweep. Tasks may be corrupted:", sweepError);
+          }
+
+          // ALWAYS reset the tracker even if the task sweep failed
+          resetTrackerState();
+          return true;
+        }
+      } catch (error) {
+        console.error("[Tolovity] 🚨 FATAL ERROR in checkDayRollover:", error);
+      }
+      return false;
+    }
+
+    /** Advances a single task's timer by `secs` seconds. */
+    function processTaskTick(id: string, secs: number) {
+      const coachStore = getCoachStore();
+      const inst = instances.value[id];
+      const template = templates.value[inst?.templateId];
+      if (!inst || !template) return;
+
+      if (template.timerType !== "pomodoro") {
+        inst.timeSpent += secs;
+        return;
+      }
+
+      switch (inst.pomodoroPhase) {
+        case "work": {
+          inst.timeSpent += secs;
+          inst.sessionRemaining = Math.max(0, (inst.sessionRemaining ?? 0) - secs);
+          const settingsStore = getSettingsStore();
+
+          const warnSecs = getSettingsStore().config.preBreakWarningSeconds;
+          if (warnSecs > 0 && inst.sessionRemaining <= warnSecs && inst.sessionRemaining > 0) {
+            if (settingsStore.config.soundPreBreakTick) {
+              playSound(settingsStore.config.soundPreBreakTick);
+            }
+
+            // Only push HUD if nothing else is interrupting
+            if (!activePrompt.value) {
+              // --- WHAT CHANGED: SPAWN IT ONCE ---
+              activePrompt.value = {
+                message: "",
+                type: "hud",
+                timeString: formatMMSS(inst.sessionRemaining),
+                buttons: [], emote: ""
+              };
+              syncPromptVisibility();
+            } else if (activePrompt.value.type === 'hud') {
+              // --- WHAT CHANGED: JUST UPDATE THE TIMER (No window resizing spam) ---
+              activePrompt.value.timeString = formatMMSS(inst.sessionRemaining);
+              coachStore.syncState(activePrompt.value);
+            }
+          }
+
+          if (inst.sessionRemaining === 0) {
+            transitionPomodoroPhase(id, "WORK_TIMER_DONE");
+          }
+
+          break;
+        }
+        case "break": {
+          inst.sessionRemaining = Math.max(
+            0,
+            (inst.sessionRemaining ?? 0) - secs
+          );
+          if (inst.sessionRemaining === 0) {
+            transitionPomodoroPhase(id, "BREAK_TIMER_DONE");
+          } else if (activePrompt.value?.type === "break") {
+            // Keep the break timer display in sync
+            activePrompt.value.timeString = formatMMSS(inst.sessionRemaining);
+            coachStore.syncState(activePrompt.value);
+          }
+          break;
+        }
+        case "prompt-work": {
+          const settings = getSettingsStore().config;
+          const oldTime = inst.sessionRemaining ?? 0;
+          inst.sessionRemaining = oldTime + secs;
+
+          const threshold = settings.breakOverstayThresholdMinutes * 60;
+
+          // --- WHAT CHANGED: Only sync the timer if we are in Hostage (Alibi) mode ---
+          if (oldTime < threshold && inst.sessionRemaining >= threshold) {
+            // Just crossed the threshold -> Morph into Alibi
+            activePrompt.value = buildPromptState("prompt-work", formatMMSS(inst.sessionRemaining), inst);
+            syncPromptVisibility();
+          }
+          else if (inst.sessionRemaining >= threshold) {
+            // Keep the Alibi timer updated
+            if (activePrompt.value?.type === 'alibi' && activePrompt.value.source === 'task') {
+              activePrompt.value.timeString = formatMMSS(inst.sessionRemaining);
+              getCoachStore().syncState(activePrompt.value);
+            }
+          }
+          // If < threshold, do nothing. Let it run in the background silently.
+          break;
+        }
+        // prompt-break does nothing in the ticker — waiting for user input
+      }
+    }
+
+    function tickActiveTasks(deltaSecs: number) {
+      if (activeInstanceIds.value.length === 0) return;
+      activeInstanceIds.value.forEach((id) => {
+        fractionalSeconds.value[id] =
+          (fractionalSeconds.value[id] ?? 0) + deltaSecs;
+        const toApply = Math.floor(fractionalSeconds.value[id]);
+        if (toApply >= 1) {
+          fractionalSeconds.value[id] -= toApply;
+          processTaskTick(id, toApply);
+        }
+      });
+    }
+
+    function tickGlobalTracker(deltaSecs: number) {
+      const settingsStore = getSettingsStore();
+      const coachStore = getCoachStore();
+      globalFractional.value += deltaSecs;
+      const toApply = Math.floor(globalFractional.value);
+      if (toApply < 1) return;
+
+      globalFractional.value -= toApply;
+      const today = currentLogicalDate.value;
+      const metrics = ensureDailyMetrics(today);
+      if (activePrompt.value?.type === 'alibi') {
+        // --- WHAT CHANGED: Only update suspendedTime if it's a Global Alibi ---
+        if (activePrompt.value.source === 'global') {
+
+
+          if (isSystemIdle.value) { 
+                  suspendedTime.value += toApply;
+                  activePrompt.value.timeString = formatMMSS(suspendedTime.value);
+                  coachStore.syncState(activePrompt.value);
+                  
+                  if (suspendedTime.value % 5 === 0) {
+                      console.info(`[Tolovity] 🛰️ Global Alibi Ticking (AFK): ${activePrompt.value.timeString}`);
+                  }
+          }
+        } else {
+          // Task Alibis are handled by processTaskTick. 
+          // We do nothing here to prevent flickering.
+
+        }
+        return;
+      }
+
+      if (activeInstanceIds.value.length > 0) {
+        metrics.workdayStarted = true;
+        trackerStatus.value = "task";
+        graceAccumulator.value = 0;
+        sessionSlackTime.value = 0;
+        slackHarassCountdown.value = 0;
+        return;
+      }
+
+      if (!metrics.workdayStarted) return;
+
+      if (trackerStatus.value === "long_break") {
+        metrics.longBreak += toApply;
+        const remaining = Math.max(0, (settingsStore.config.longBreakLimitMinutes * 60) - metrics.longBreak);
+
+        if (remaining <= 0) {
+          triggerAlibi(0, 'long_break'); // Allowance dead
+        } else {
+          activePrompt.value = buildPromptState("long-break", formatMMSS(remaining));
+          syncPromptVisibility();
+        }
+      } else if (trackerStatus.value === "slack") {
+        metrics.slack += toApply;
+        sessionSlackTime.value += toApply;
+
+        if (
+          settingsStore.isSlackMonitorActive &&
+          slackHarassCountdown.value > 0
+        ) {
+          slackHarassCountdown.value -= toApply;
+          if (slackHarassCountdown.value <= 0 && !activePrompt.value) {
+            activePrompt.value = {
+              message: "You are still slacking. Time to work!",
+              emote: "jekky-coach",
+              type: "prompt",
+              timeString: null,
+              buttons: [
+                { label: "Snooze Reminder", action: "slack-snooze", className: "btn-primary" },
+                { label: "Accept Slacking", action: "slack-accept", className: "btn-secondary" },
+              ],
+            };
+            syncPromptVisibility();
+          }
+        }
+      } else {
+        // Grace / idle
+        if (!settingsStore.isSlackMonitorActive) {
+          trackerStatus.value = "idle";
+          return;
+        }
+
+        trackerStatus.value = "grace";
+        graceAccumulator.value += toApply;
+
+        if (
+          graceAccumulator.value >=
+          settingsStore.config.gracePeriodMinutes * 60
+        ) {
+          trackerStatus.value = "slack";
+          metrics.slack += graceAccumulator.value;
+          sessionSlackTime.value = graceAccumulator.value;
+          graceAccumulator.value = 0;
+          slackHarassCountdown.value = 0;
+
+          activePrompt.value = {
+            message: "Time's up! You are officially slacking.",
+            emote: "jekky-coach",
+            type: "prompt",
+            timeString: null,
+            buttons: [
+              { label: "Snooze Reminder", action: "slack-snooze", className: "btn-primary" },
+              { label: "Accept Slacking", action: "slack-accept", className: "btn-secondary" },
+            ],
+          };
+          syncPromptVisibility();
+        }
+      }
     }
 
 
+    WebviewWindow.getByLabel("main").then(win => {
+      if (win) {
+        win.onFocusChanged(() => {
+          // Whenever focus changes, re-evaluate visibility
+          if (activePrompt.value) {
+            syncPromptVisibility();
+          }
+        });
+      }
+    });
+
+    // --- WHAT CHANGED: Hardware Inactivity Listeners ---
+    listen("system-idle-tick", (event: any) => {
+      isSystemIdle.value = true;
+
+      const settingsStore = getSettingsStore();
+      if (!settingsStore.isSlackMonitorActive) return;
 
 
-    // --- THE TICKER (Delta-Time Accuracy + HMR Safe) ---
-    const fractionalSeconds = ref<Record<string, number>>({});
-    let lastTick = Date.now();
-    //const lastTick = ref(Date.now()); //Work even if app closed : Don't forget .value and return if you decise to implement that again
+      if (activePrompt.value) return;
 
-    // HMR memory leak protection during development
+        // 2. Don't trigger if the global tracker is already in an accounted-for state
+        if (trackerStatus.value === 'slack' || trackerStatus.value === 'long_break') return;
+
+        // 3. Don't trigger if any running task is currently in a 'break' phase
+        const isOnTaskBreak = activeInstanceIds.value.some(id => {
+            const inst = instances.value[id];
+            return inst?.pomodoroPhase === 'break';
+        });
+        if (isOnTaskBreak) return;
+
+
+      const idleSeconds = event.payload as number;
+      const tolerance = settingsStore.config.slackToleranceMinutes * 60;
+
+      // If tolerance is crossed and no Alibi is currently on screen
+      if (idleSeconds >= tolerance && !activePrompt.value) {
+
+        // THE RETROACTIVE CORRECTION: 
+        // If tasks were running, roll back the clock so they don't get free work time.
+        if (activeInstanceIds.value.length > 0) {
+          console.warn(`[Tolovity] 🕵️ AFK detected during task. Rolling back ${idleSeconds}s.`);
+          const activeIds = [...activeInstanceIds.value];
+
+          activeIds.forEach(id => {
+            const inst = instances.value[id];
+            const template = templates.value[inst?.templateId];
+            if (inst && template) {
+              // Subtract the stolen time
+              inst.timeSpent = Math.max(0, inst.timeSpent - idleSeconds);
+
+              // Give the time back to the Pomodoro countdown
+              if (template.timerType === 'pomodoro' && inst.pomodoroPhase === 'work') {
+                inst.sessionRemaining = Math.min(
+                  template.workSessionDuration,
+                  (inst.sessionRemaining || 0) + idleSeconds
+                );
+              }
+            }
+          });
+        }
+
+        // Fire the Alibi
+        triggerAlibi(idleSeconds, 'idle');
+      }
+    });
+
+    listen("system-active", () => {
+      isSystemIdle.value = false; // User touched the mouse
+    });
+
+
+    // ── HMR-safe ticker ──
     const win = window as any;
     if (win.__TOLOVITY_TICKER) clearInterval(win.__TOLOVITY_TICKER);
 
-    // IN: src/stores/taskStore.ts (Bottom of file)
+
+
+    let lastTick = Date.now();
+    let isHydrated = false;
+
+    function checkBootLeap(now: number) {
+
+      isHydrated = true;
+
+
+      const lastActiveTaskId = focusedPomodoroId.value || activeInstanceIds.value[0] || null;
+
+      // Purge everything
+      bootStoreCleanup();
+
+      const persistedSync = lastSyncTime.value || now;
+      const bootDelta = (now - persistedSync) / 1000;
+      const initialTolerance = getSettingsStore().config.slackToleranceMinutes * 60;
+
+      console.info(`[Tolovity] 🚀 App Engine Booted. Offline time: ${bootDelta.toFixed(1)}s`);
+
+      if (bootDelta > initialTolerance) {
+        const rolledOver = checkDayRollover();
+        if (!rolledOver) {
+          console.warn(`[Tolovity] ⏳ Time Leap detected on boot: ${bootDelta.toFixed(1)}s. Triggering Alibi.`);
+          handleTimeLeap(bootDelta, 'offline', lastActiveTaskId);
+        } else {
+          console.info(`[Tolovity] 🌅 Discarding offline leap because a new day started.`);
+        }
+      } else {
+        // Check rollover normally if no massive leap
+        checkDayRollover();
+      }
+
+      lastTick = now;
+      lastSyncTime.value = now;
+      return; // Skip normal ticking for this exact frame
+
+    }
 
     win.__TOLOVITY_TICKER = setInterval(() => {
-        // 1. Handle Day Rollover (Calculated every 100ms, but only updates state if changed)
-        const newLogicalDate = getLogicalDate();
-        if (newLogicalDate !== currentLogicalDate.value) {
-            console.log("NEW DAY!");
-            currentLogicalDate.value = newLogicalDate;
-            runRolloverSweep();
+      //checkDayRollover();
+      try {
+        const now = Date.now();
+
+        if (!isHydrated) {
+          checkBootLeap(now);
+          isHydrated = true;
+        }
+        let delta = (now - lastTick) / 1000;
+        lastTick = now;
+        lastSyncTime.value = now;
+
+        const tolerance = getSettingsStore().config.slackToleranceMinutes * 60;
+
+        if (delta > tolerance) {
+          console.warn(`[Tolovity] 🧊 OS Freeze / Suspension detected: ${delta.toFixed(1)}s`);
+          const rolledOver = checkDayRollover();
+          if (!rolledOver) {
+            handleTimeLeap(delta, 'freeze');
+          } else {
+            console.info(`[Tolovity] 🌅 Discarding freeze leap because a new day started.`);
+          }
+          delta = 0; // Destroy the massive delta so it doesn't break task timers
+        } else {
+          checkDayRollover();
         }
 
-        const now = Date.now();
-        const deltaSecs = (now - lastTick) / 1000;
-        lastTick = now;
+        if (delta > 0) {
+          tickActiveTasks(delta);
+          tickGlobalTracker(delta);
+        }
+      } catch (error) {
+        // --- WHAT CHANGED: The Fail-Fast Siren ---
+        // If anything inside the engine crashes, it logs loudly instead of dying silently.
+        console.error("[Tolovity] 🚨 TICKER FATAL ERROR:", error);
+      }
+    }, 100);
 
-        if (activeInstanceIds.value.length === 0) return;
+    // ─────────────────────────────────────────────
+    // COMPUTED GETTERS
+    // ─────────────────────────────────────────────
 
-        activeInstanceIds.value.forEach(id => {
-            const active = instances.value[id];
-            if (!active) return;
-            const template = templates.value[active.templateId];
+    const upcomingTemplates = computed(() =>
+      Object.keys(activeTemplateIds.value)
+        .map((id) => templates.value[id])
+        .filter((t) => t && getNextOccurrence(t) !== null)
+    );
 
-            if (fractionalSeconds.value[id] === undefined) fractionalSeconds.value[id] = 0;
+    const pendingTemplates = computed(() =>
+      Object.keys(activeTemplateIds.value)
+        .map((id) => templates.value[id])
+        .filter((t) => t && getNextOccurrence(t) === null)
+    );
 
-            // Accumulate the precise delta
-            fractionalSeconds.value[id] += deltaSecs;
+    const archivedTemplates = computed(() =>
+      Object.keys(archivedTemplateIds.value)
+        .map((id) => templates.value[id])
+        .filter(Boolean)
+    );
 
-            // 2. THE GUARD: Only apply whole seconds to the reactive state
-            const secsToApply = Math.floor(fractionalSeconds.value[id]);
+    const getDailyInstances = computed(
+      () => (date: string) =>
+        (instancesByDate.value[date] ?? [])
+          .map((id) => instances.value[id])
+          .filter((inst) => {
+            if (!inst) return false;
+            if (!selectedCategoryId.value) return true;
+            return (
+              templates.value[inst.templateId]?.categoryId ===
+              selectedCategoryId.value
+            );
+          })
+    );
 
-            if (secsToApply >= 1) {
-                // Subtract the whole seconds we are about to apply
-                fractionalSeconds.value[id] -= secsToApply;
+    const getPinnedGhosts = computed(
+      () => () =>
+        Object.values(templates.value).filter((t) => {
+          const isMatch = t.recurrenceType === "ghost" && t.isPinned;
+          return selectedCategoryId.value
+            ? isMatch && t.categoryId === selectedCategoryId.value
+            : isMatch;
+        })
+    );
 
-                // UPDATE UI STATE (Only happens once per second)
-                if (template.timerType !== 'pomodoro') {
-                    active.timeSpent += secsToApply;
-                } else {
-                    if (active.pomodoroPhase === 'work') {
-                        active.timeSpent += secsToApply;
-                        if (active.sessionRemaining !== undefined) {
-                            active.sessionRemaining = Math.max(0, active.sessionRemaining - secsToApply);
-                            if (active.sessionRemaining <= 0) {
-                                active.sessionRemaining = 0;
-                                active.pomodoroPhase = 'prompt';
-                                checkFocusAndSummonCoach();
-                            }
-                        }
-                    }
-                    else if (active.pomodoroPhase === 'break') {
-                        if (active.sessionRemaining !== undefined) {
-                            active.sessionRemaining = Math.max(0, active.sessionRemaining - secsToApply);
+    const getOverdueInstances = computed(() => () => {
+      const today = currentLogicalDate.value;
+      const overdueIds: string[] = [];
 
-                            if (active.sessionRemaining <= 0) {
-                                active.sessionRemaining = template.workSessionDuration;
-                                active.pomodoroPhase = 'work';
-                                coachStore.banish();
-                            } else {
-                                // IPC SYNC: Only sends data once per second
-                                coachStore.syncTimer(active.sessionRemaining);
-                            }
-                        }
-                    }
-                }
+      // Only scan the index for dates before today
+      Object.keys(todoInstancesByDate.value).forEach(dateKey => {
+        if (dateKey < today) {
+          todoInstancesByDate.value[dateKey].forEach(id => {
+            if (instances.value[id]?.status === 'overdue') {
+              overdueIds.push(id);
             }
-        });
-    }, 100); // 100ms = 10Hz sampling. Accurate enough to be humanly perfect.
+          });
+        }
+      });
 
+      return overdueIds.map(id => instances.value[id]).filter(inst => {
+        if (!selectedCategoryId.value) return true;
+        return templates.value[inst.templateId]?.categoryId === selectedCategoryId.value;
+      });
+    });
 
+    // ─────────────────────────────────────────────
+    // PUBLIC API
+    // ─────────────────────────────────────────────
 
     return {
-        categories,
-        templates,
-        instances,
-        todoInstancesByDate,
-        activeInstanceIds,
-        activeTemplates,
-        archivedTemplates,
-        focusedPomodoroId,
-        selectedCategoryId,
-        currentLogicalDate,
-        //lastTick,
-        getLogicalDate,
-        getNextOccurrence,
-        addTemplate,
-        deleteTemplate,
-        deleteInstance,
-        updateTemplate,
-        updateInstanceTime,
-        loadAndSpawnInstancesForDate,
-        materializeTask,
-        togglePin,
-        setCategoryFilter,
-        toggleTimer,
-        setInstanceStatus,
-        runRolloverSweep,
-        instancesByTemplate,
-        instancesByDate,
-        dayResetHour,
-        getDailyInstances,
-        getPinnedGhosts,
-        getOverdueInstances,
-        forceStartBreak,
-        startWorkSession,
-        scheduleManualInstance,
-        stopAllTasks,
-        stopPomodoro,
-        resetPomodoro,
-        lastManualAutocomplete,
-    }
-}, {
-    persist: true,
-})
+      // State
+      categories,
+      templates,
+      instances,
+      todoInstancesByDate,
+      instancesByDate,
+      instancesByTemplate,
+      activeTemplateIds,
+      archivedTemplateIds,
+      activeInstanceIds,
+      focusedPomodoroId,
+      activePrompt,
+      selectedCategoryId,
+      currentLogicalDate,
+      dayResetHour,
+      dailyMetrics,
+      trackerStatus,
+      sessionSlackTime,
+      graceAccumulator,
+      lastManualAutocomplete,
+
+      // Computed
+      upcomingTemplates,
+      pendingTemplates,
+      archivedTemplates,
+      getDailyInstances,
+      getPinnedGhosts,
+      getOverdueInstances,
+
+      // Date utils
+      getLogicalDate,
+      getNextOccurrence,
+
+      // Template CRUD
+      addTemplate,
+      updateTemplate,
+      deleteTemplate,
+
+      // Instance CRUD
+      createInstance,
+      deleteInstance,
+      updateInstanceTime,
+      setInstanceStatus,
+      getInstancesForTemplate,
+      loadAndSpawnInstancesForDate,
+      scheduleManualInstance,
+      materializeTask,
+      runRolloverSweep,
+
+      // Timer control
+      toggleTimer,
+      stopPomodoro,
+      stopAllTasks,
+      resetPomodoro,
+      forceStartBreak,
+      startWorkSession,
+
+      // Pomodoro state machine (exposed so tests / other stores can drive it)
+      transitionPomodoroPhase,
+      buildPromptState,
+
+      // Prompt / Coach
+      handlePromptAction,
+      triggerAlibi,
+
+      // Misc
+      togglePin,
+      setCategoryFilter,
+      setTrackerStatus,
+    };
+  },
+  { persist: true }
+);

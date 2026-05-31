@@ -145,6 +145,7 @@ const views = {
     padding-top: 16px;
     min-height: 100%;
     box-sizing: border-box;
+  
   }
 
 

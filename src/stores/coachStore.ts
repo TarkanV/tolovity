@@ -1,21 +1,56 @@
-import { defineStore } from 'pinia';
-import { PhysicalPosition, primaryMonitor, Window } from '@tauri-apps/api/window';
+//coachStore.ts 
+
+import { defineStore, acceptHMRUpdate } from 'pinia';
+import { PhysicalPosition, PhysicalSize, primaryMonitor, Window } from '@tauri-apps/api/window';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'; 
 import { listen } from '@tauri-apps/api/event';
 import { useTaskStore } from './taskStore';
-import { formatMMSS } from '../utils/timeUtils';
 
-export interface CoachButton {
-  label: string;
-  action: string;
-  color: string;
-}
+
+
+const WINDOW_MODES = {
+    'coach': { width: 1100, height: 400, align: 'bottom-center' },
+    'alibi': { width: 800, height: 600, align: 'center' }, // Increased height for dropdown
+    'hud':   { width: 150, height: 80, align: 'top-center' }  // Smallest possible for just the timer
+};
+
+export type OverlayMode = keyof typeof WINDOW_MODES;
+
 
 export const useCoachStore = defineStore('coach', () => {
   
-  /**
-   * Centers the overlay window at the bottom of the current monitor.
-   */
+
+
+  async function configureWindow(win: Window, mode: OverlayMode) {
+    const monitor = await primaryMonitor();
+    if (!monitor) return;
+
+    const config = WINDOW_MODES[mode];
+    
+    // 1. Resize the window dynamically
+    await win.setSize(new PhysicalSize(config.width, config.height));
+
+    // 2. Position it based on the mode's alignment rules
+    let x = 0, y = 0;
+    if (config.align === 'bottom-center') {
+        x = (monitor.size.width / 2) - (config.width / 2);
+        y = monitor.size.height - config.height - 50; // Slightly above bottom
+    } else if (config.align === 'center') {
+        x = (monitor.size.width / 2) - (config.width / 2);
+        y = (monitor.size.height / 2) - (config.height / 2);
+    }else if (config.align === 'top-center') {
+        x = (monitor.size.width / 2) - (config.width / 2);
+        y = 20; // Slightly below the absolute top
+    } 
+    else if (config.align === 'top-right') {
+        x = monitor.size.width - config.width - 50;
+        y = 50;
+    }
+    
+    await win.setPosition(new PhysicalPosition(Math.round(x), Math.round(y)));
+  }
+
+  /*
   async function positionOverlay(win: Window) {
     const monitor = await primaryMonitor();
     if (monitor) {
@@ -25,77 +60,73 @@ export const useCoachStore = defineStore('coach', () => {
       await win.setPosition(new PhysicalPosition(x, y));
     }
   }
+  */
 
-  /**
-   * Summons the Coach Overlay with specific content.
-   * @param emote - The ID of the expression to show (e.g., 'angry', 'neutral')
-   */
-  async function summon(message: string, buttons: CoachButton[] = [], emote: string = 'neutral', timeString: string | null = null) {
-    const overlayWin = await WebviewWindow.getByLabel('coach'); // We keep the window label 'coach' in config for now
-
+  /*
+  // Brings the window to the front and syncs the state
+  async function summon(promptState: any) {
+    const overlayWin = await WebviewWindow.getByLabel('coach');
     if (overlayWin) {
       await positionOverlay(overlayWin);
-      
-      // We send the emote along with the message and buttons
-      await overlayWin.emit('coach-open', { message, buttons, emote, timeString });
-
+      await overlayWin.emit('coach-sync-state', promptState);
       await overlayWin.show();
       await overlayWin.setFocus();
     }
   }
+    */
 
+  async function summon(promptState: any, mode: OverlayMode = 'coach') {
+    const overlayWin = await WebviewWindow.getByLabel('coach');
+    if (overlayWin) {
+      await configureWindow(overlayWin, mode);
+      // We pass the mode to the Vue component so it knows which UI to render
+      await overlayWin.emit('coach-sync-state', { ...promptState, mode });
+      
+       await overlayWin.setAlwaysOnTop(true);
+      await overlayWin.show();
+
+
+      
+      
+      //await overlayWin.setFocus();
+    }
+  }
+
+
+  // Updates the window content without hiding/showing it (no flicker)
+  async function syncState(promptState: any) {
+    const overlayWin = await WebviewWindow.getByLabel('coach');
+    if (overlayWin) {
+        // --- WHAT CHANGED: Map prompt type to window mode dynamically ---
+        const modeMap: Record<string, OverlayMode> = {
+            'prompt': 'coach', 'break': 'coach', 'alibi': 'alibi', 'hud': 'hud'
+        };
+        const mode = modeMap[promptState.type] || 'coach';
+        
+        await configureWindow(overlayWin, mode);
+        await overlayWin.emit('coach-sync-state', { ...promptState, mode });
+    }
+}
+
+  // Hides the window
   async function banish() {
     const overlayWin = await WebviewWindow.getByLabel('coach');
     if (overlayWin) await overlayWin.hide();
   }
 
-    async function syncTimer(seconds: number) {
-      const timeString = formatMMSS(seconds);
-      await updateTimer(timeString);
-  }
+   
 
-  async function updateTimer(timeString: string) {
-       
-        const coachWin = await WebviewWindow.getByLabel('coach');
-        if (coachWin) {
-            await coachWin.emit('coach-tick', { timeString });
-        }
-    }
-
-  // Global listener for responses from the overlay
+  // Listens for clicks from the Coach window and routes them to the Task Store
   listen('coach-response', (event: any) => {
-        const taskStore = useTaskStore();
-        const { action } = event.payload;
+      const taskStore = useTaskStore();
+      const { action, payload } = event.payload;
 
-        if (!taskStore.focusedPomodoroId) return;
+    //  if (taskStore.focusedPomodoroId) {
+       
+          taskStore.handlePromptAction(taskStore.focusedPomodoroId, action, payload);
+     // }
+  });
 
-        if (action === 'start-break') {
-            taskStore.forceStartBreak(taskStore.focusedPomodoroId);
-            // MORPH the bubble into the Break Timer interface
-
-
-            // 2. IMMEDIATE SYNC: Get the newly set session time and push to UI immediately
-            const inst = taskStore.instances[taskStore.focusedPomodoroId];
-            const initialTime = inst?.sessionRemaining !== undefined ? formatMMSS(inst.sessionRemaining) : null;
-
-            
-            summon("Taking a Break...", [
-                { label: "Skip Break", action: "skip-break", color: "#f2cb6c" },
-                { label: "Stop Task", action: "stop-task", color: "#f26c6c" },
-                
-            ], 
-            'jekky-coach', initialTime,
-        );
-        } 
-        else if (action === 'skip-break') {
-            taskStore.startWorkSession(taskStore.focusedPomodoroId);
-            banish();
-        } 
-        else if (action === 'stop-task') {
-            taskStore.stopPomodoro(taskStore.focusedPomodoroId); // FIXED: Resets the task completely
-            banish();
-        }
-    });
-
-  return { summon, banish, updateTimer, syncTimer };
+  return { summon, banish, syncState };
 });
+

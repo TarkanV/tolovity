@@ -1,4 +1,6 @@
-import { defineStore } from "pinia";
+//uStore.ts
+
+import { defineStore, acceptHMRUpdate } from "pinia";
 
 import { ref } from "vue";
 
@@ -6,7 +8,7 @@ import { ref } from "vue";
 export interface DialogButton {
     label: string;
     value: any;
-    className: 'btn-primary' | 'btn-secondary' | 'btn-danger'; // e.g., 'btn-danger', 'btn-primary', 'btn-secondary'
+    className: 'btn-primary' | 'btn-secondary' | 'btn-tertiary' | 'btn-danger'; // e.g., 'btn-danger', 'btn-primary', 'btn-secondary'
     isDefault?: boolean; // NEW: Triggers on Enter
     isCancel?: boolean; 
 }
@@ -68,3 +70,5 @@ export const useUiStore = defineStore('uiStore', () => {
 
 
 }) 
+
+

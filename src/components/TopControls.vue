@@ -2,8 +2,7 @@
 import { computed } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
 import { useSettingsStore } from '../stores/settingsStore';
-import { emit } from '@tauri-apps/api/event';
-import { getAllWindows } from '@tauri-apps/api/window';// Import the specific window object
+import { formatMMSS,  formatSlackTime} from '../utils/timeUtils';
 import { useCoachStore } from '../stores/coachStore';
 
 const taskStore = useTaskStore();
@@ -20,24 +19,16 @@ const settingsStore = useSettingsStore();
 
 const coach = useCoachStore();
 
-async function handleTestCoach() {
-    await coach.summon(
-        "Get back to work, fresh meat!", 
-        [
-            { label: "Okay...", action: "confirm", color: "#b5d8b6" },
-            { label: "No!", action: "reject", color: "#f26c6c" }
-        ],
-        "jekky-coach" // Testing a specific emote from our library
-    );
-}
 
 // Find the single active Pomodoro task (if any)
 const activePomodoroInfo = computed(() => {
     const id = taskStore.focusedPomodoroId;
+   
     if (!id) return null;
 
     const inst = taskStore.instances[id];
     const temp = taskStore.templates[inst?.templateId];
+   
     if (inst && temp) return { instance: inst, template: temp };
 
     return null;
@@ -67,74 +58,93 @@ function handleStartBreak() {
     const info = activePomodoroInfo.value;
     if (info) taskStore.forceStartBreak(info.instance.id);
 }
+
+
+const todayMetrics = computed(() => {
+    return taskStore.dailyMetrics[taskStore.currentLogicalDate] || { slack: 0, longBreak: 0 };
+});
+
+const graceTimeRemaining = computed(() => {
+    const limit = settingsStore.config.gracePeriodMinutes * 60;
+    return Math.max(0, limit - taskStore.graceAccumulator);
+});
+
 </script>
 
-<!-- Inside src/components/TopControls.vue -->
+
+
+
 <template>
     <div class="top-controls-bar">
-
+        
         <div class="pomodoro-controls">
+            <!-- 1. TASK AREA (Always visible if a task is focused) -->
             <template v-if="activePomodoroInfo">
-
-                <!-- TASK NAME -->
-                <div class="focused-task-title" :title="activePomodoroInfo.template.title">
-                    {{ activePomodoroInfo.template.title }}
-                </div>
-
-                <!-- COUNTDOWN -->
-                <div class="countdown-display" :class="activePomodoroInfo.instance.pomodoroPhase">
-                    <span class="phase-label">{{ activePomodoroInfo.instance.pomodoroPhase?.charAt(0).toUpperCase()
-                        }}</span>
-                    <span class="time" v-if="activePomodoroInfo.instance.pomodoroPhase === 'work'">
-                        {{ formatSessionTime(activePomodoroInfo.instance.sessionRemaining || 0,
-                            activePomodoroInfo.template.workSessionDuration) }}
-                    </span>
-                    <span class="time" v-else-if="activePomodoroInfo.instance.pomodoroPhase === 'prompt'">WAITING</span>
-                    <span class="time" v-else>ON BREAK</span>
-                </div>
-
-                <!-- PLAY/PAUSE BUTTON -->
+                
+                <!-- PLAY/PAUSE -->
                 <button class="ctrl-btn round" @click="taskStore.toggleTimer(activePomodoroInfo.instance.id)"
                     :title="isRunningPomodoro ? 'Pause Task' : 'Resume Task'">
                     <span class="material-icons" :style="{ color: isRunningPomodoro ? 'var(--accent-primary)' : '' }">
                         {{ isRunningPomodoro ? 'pause' : 'play_arrow' }}
                     </span>
                 </button>
-                <button class="ctrl-btn round" @click="taskStore.resetPomodoro()">
-                    <span class="material-icons" :style="{ color: isRunningPomodoro ? 'var(--accent-primary)' : '' }">
-                        replay
-                    </span> 
+
+                <!-- TASK TITLE -->
+                <div class="focused-task-title" :title="activePomodoroInfo.template.title">
+                    {{ activePomodoroInfo.template.title }}
+                </div>
+
+                <!-- COUNTDOWN (Visible only when running) -->
+                <div v-if="isRunningPomodoro" class="countdown-display" :class="activePomodoroInfo.instance.pomodoroPhase">
+                    <span class="phase-label">{{ activePomodoroInfo.instance.pomodoroPhase?.charAt(0).toUpperCase() }}</span>
+                    <span class="time" v-if="activePomodoroInfo.instance.pomodoroPhase === 'work'">
+                        {{ formatSessionTime(activePomodoroInfo.instance.sessionRemaining || 0, activePomodoroInfo.template.workSessionDuration) }}
+                    </span>
+                    <span class="time" v-else-if="activePomodoroInfo.instance.pomodoroPhase?.startsWith('prompt')">WAITING</span>
+                    <span class="time" v-else>ON BREAK</span>
+                </div>
+
+                <!-- REPLAY / RESET (RESTORED) -->
+                <button class="ctrl-btn round" @click="taskStore.resetPomodoro()" title="Reset Session">
+                    <span class="material-icons">replay</span> 
                 </button>
 
-                <!-- FORCE BREAK BUTTON -->
+                <!-- FORCE BREAK (RESTORED) -->
                 <button class="ctrl-btn round" :disabled="!isRunningPomodoro" @click="handleStartBreak"
                     title="Force Start Break Now">
                     <span class="material-icons">coffee</span>
                 </button>
             </template>
 
-            <div v-else class="no-pomodoro-placeholder">
-                <span class="material-icons" style="font-size: 20px; opacity: 0.3;">timer_off</span>
-                <span style="margin-left: 8px; font-size: 0.85rem; opacity: 0.5;">No active session</span>
-            </div>
+
         </div>
 
+        <!-- 3. GLOBAL ACTIONS (Right Side) -->
         <div class="global-actions">
+                        <!-- 2. GLOBAL TRACKER AREA (Visible BESIDE the task when it is paused) -->
+            <template v-if="!isRunningPomodoro">
+                <div v-if="taskStore.trackerStatus === 'grace'" class="global-status grace">
+                    <span class="material-icons icon">hourglass_empty</span>
+                    <span class="text">Slack in {{ formatMMSS(graceTimeRemaining) }}</span>
+                </div>
 
-             <button 
-                class="ctrl-btn round" 
-                @click="handleTestCoach" 
-                title="Test Coach Window"
-            >
-                <span class="material-icons" style="color: #f7c5a0;">bug_report</span>
-            </button>
-            <!-- Icon Only: Stop All -->
+                <div v-else-if="taskStore.trackerStatus === 'slack'" class="global-status slack">
+                    <span class="material-icons icon">warning</span>
+                    <span class="text">Slacking:  <br> {{ formatSlackTime(taskStore.sessionSlackTime) }}</span>
+                    <span class="sub-text">Total: <br> {{ formatSlackTime(todayMetrics.slack) }}</span>
+                </div>
+
+                <div v-else-if="taskStore.trackerStatus === 'long_break'" class="global-status break">
+                    <span class="material-icons icon">coffee</span>
+                    <span class="text">Long Break: {{ formatSlackTime(todayMetrics.longBreak) }}</span>
+                </div>
+            </template>
+             
             <button class="ctrl-btn round danger" @click="taskStore.stopAllTasks()"
                 :disabled="taskStore.activeInstanceIds.length === 0" title="Stop All Running Tasks">
                 <span class="material-icons">stop</span>
             </button>
 
-            <!-- Icon Only: Slack Monitor -->
             <button class="ctrl-btn round slack-toggle" :class="{ active: settingsStore.isSlackMonitorActive }"
                 @click="settingsStore.toggleSlackMonitor()"
                 :title="settingsStore.isSlackMonitorActive ? 'Disable Slack Monitor' : 'Enable Slack Monitor'">
@@ -142,8 +152,25 @@ function handleStartBreak() {
                     {{ settingsStore.isSlackMonitorActive ? 'visibility' : 'visibility_off' }}
                 </span>
             </button>
-        </div>
 
+             <button 
+                class="ctrl-btn round" 
+                :class="{ active: taskStore.trackerStatus === 'long_break' }"
+                @click="taskStore.setTrackerStatus('long_break')" 
+                title="Manual Long Break"
+            >
+                <span class="material-icons">coffee</span>
+            </button>
+
+            <button 
+                class="ctrl-btn round danger" 
+                :class="{ active: taskStore.trackerStatus === 'slack' }"
+                @click="taskStore.setTrackerStatus('slack')" 
+                title="Manual Slack"
+            >
+                <span class="material-icons">warning</span>
+            </button>
+        </div>
     </div>
 </template>
 
@@ -282,4 +309,51 @@ function handleStartBreak() {
         opacity: 0.6;
     }
 }
+
+
+.global-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-weight: bold;
+    font-family: monospace;
+    font-size: 1.1rem;
+    height: 44px; /* Matches buttons */
+}
+
+.global-status .icon { font-size: 18px; }
+.global-status .sub-text { font-size: 0.8rem; opacity: 0.7; margin-left: 8px; font-weight: normal; }
+
+.global-status.idle { color: var(--text-secondary); background: rgba(255, 255, 255, 0.05); }
+.global-status.grace { color: #f2cb6c; background: rgba(242, 203, 108, 0.1); border-left: 3px solid #f2cb6c; }
+.global-status.slack { color: #f7768e; background: rgba(247, 118, 142, 0.1); border-left: 3px solid #f7768e; animation: pulse 2s infinite; }
+.global-status.break { color: #9ece6a; background: rgba(158, 206, 106, 0.1); border-left: 3px solid #9ece6a; }
+
+.ctrl-btn.active {
+    background: rgba(255, 255, 255, 0.15);
+    border-color: var(--text-primary);
+}
+
+.task-mini-control {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-right: 15px;
+    border-right: 1px solid var(--border-color);
+}
+
+.pomodoro-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px; /* Space between Task Info and Slack Status */
+    flex-grow: 1;
+}
+
+.global-status {
+    /* Make it a bit more compact so it fits beside the task */
+    min-width: 80px;
+}
+
 </style>
